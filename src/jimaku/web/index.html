@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>jimaku — 動画に自動で字幕</title>
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<header>
+  <div class="brand">
+    <span class="logo">字</span>
+    <div>
+      <h1>jimaku</h1>
+      <p class="tag">動画に自動で字幕をつける</p>
+    </div>
+  </div>
+  <div class="env" id="env" title="実行環境"></div>
+</header>
+
+<main>
+  <section class="drop" id="drop">
+    <input type="file" id="file" accept="video/*,audio/*" hidden>
+    <div class="drop-inner">
+      <div class="drop-icon">⤓</div>
+      <p class="drop-main">動画をここにドロップ</p>
+      <p class="drop-sub">またはクリックして選択（mp4 / mov / mkv / wav / mp3 …）</p>
+    </div>
+  </section>
+
+  <section class="panel" id="options">
+    <details open>
+      <summary>設定</summary>
+      <div class="grid">
+        <label>モデル
+          <select id="model"></select>
+        </label>
+        <label>言語
+          <select id="language">
+            <option value="ja">日本語</option>
+            <option value="auto">自動判定</option>
+            <option value="en">英語</option>
+            <option value="zh">中国語</option>
+            <option value="ko">韓国語</option>
+          </select>
+        </label>
+        <label>1行の幅<output id="w-out">16</output>
+          <input type="range" id="max_line_width" min="8" max="24" step="1" value="16">
+        </label>
+        <label>最大行数
+          <select id="max_lines">
+            <option value="2" selected>2行</option>
+            <option value="1">1行</option>
+          </select>
+        </label>
+        <label>最大読み速度<output id="cps-out">14</output> 字/秒
+          <input type="range" id="max_cps" min="6" max="24" step="1" value="14">
+        </label>
+        <label>最短表示<output id="min-out">1.0</output> 秒
+          <input type="range" id="min_duration" min="0.4" max="3" step="0.1" value="1">
+        </label>
+        <label>焼き込みスタイル
+          <select id="style"></select>
+        </label>
+        <label class="check">
+          <input type="checkbox" id="burn_video">
+          <span>字幕を焼き込んだ動画も作る</span>
+        </label>
+      </div>
+    </details>
+  </section>
+
+  <section class="job" id="job" hidden>
+    <div class="job-head">
+      <strong id="job-name"></strong>
+      <span class="badge" id="job-status"></span>
+    </div>
+    <div class="bar"><div class="bar-fill" id="bar"></div></div>
+    <p class="job-msg" id="job-msg"></p>
+    <div id="job-error" class="error" hidden></div>
+    <div id="job-result" hidden>
+      <div class="stats" id="stats"></div>
+      <div class="downloads" id="downloads"></div>
+      <div class="preview" id="preview"></div>
+    </div>
+  </section>
+
+  <section class="history" id="history" hidden>
+    <h2>履歴</h2>
+    <div id="history-list"></div>
+  </section>
+</main>
+
+<footer>
+  <span>faster-whisper + 文節改行 / ローカル処理・オフライン</span>
+</footer>
+
+<script src="/static/app.js"></script>
+</body>
+</html>

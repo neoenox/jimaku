@@ -1,0 +1,469 @@
+"""単語タイムスタンプから字幕キューを組み立てる.
+
+品質の要点は2つ。
+
+1. **前出しの防止** — Whisper のセグメント丸ごとではなく *単語の開始時刻* を
+   使ってキューを作る。長い無音や読点のポーズで必ずキューを切るので,
+   「まだ喋っていない言葉」が先に表示されない。
+2. **自然な改行** — 文節境界を優先する (:mod:`jimaku.bunsetsu`)。
+
+処理の流れ::
+
+    Word[] → clean → 文分割 → キュー分割 → タイミング補正 → 改行
+"""
+
+from __future__ import annotations
+
+import unicodedata  # noqa: F401  (下流のコードが使う場合に備えた再輸出は行わない)
+from dataclasses import dataclass, field, replace
+
+from .bunsetsu import chunk_bunsetsu, wrap_text
+from .text import (
+    COMMA,
+    is_sentence_end,
+    looks_japanese,
+    text_width,
+)
+
+
+@dataclass
+class Word:
+    """音声認識が返す単語 (日本語ではほぼ1文字単位)。"""
+
+    start: float
+    end: float
+    text: str
+    prob: float = 1.0
+
+
+@dataclass
+class Cue:
+    """1枚の字幕。"""
+
+    start: float
+    end: float
+    lines: list[str] = field(default_factory=list)
+
+    @property
+    def text(self) -> str:
+        return "".join(self.lines)
+
+    @property
+    def width(self) -> float:
+        return text_width(self.text)
+
+    @property
+    def duration(self) -> float:
+        return max(0.0, self.end - self.start)
+
+    @property
+    def cps(self) -> float:
+        """1秒あたりの全角文字数。"""
+        return self.width / self.duration if self.duration > 0 else 0.0
+
+
+@dataclass
+class CueOptions:
+    """字幕生成のチューニングパラメータ。"""
+
+    # 見た目
+    max_line_width: float = 16.0
+    max_lines: int = 2
+    max_cue_width: float = 28.0
+
+    # 時間
+    min_duration: float = 1.0
+    max_duration: float = 7.0
+    lead_in: float = 0.0
+    tail: float = 0.20
+    min_gap: float = 0.05
+    max_cps: float = 14.0
+
+    # 分割のしきい値
+    sentence_gap: float = 0.55
+    comma_gap: float = 0.28
+    max_sentence_duration: float = 12.0
+    max_sentence_width: float = 60.0
+
+    # 断片化の防止
+    # 読点のあとで切るのは, それなりの長さがたまってからにする
+    comma_break_min: float = 12.0
+    # これ未満の幅のキューは隣と併合する
+    min_cue_width: float = 8.0
+
+    # 後処理
+    merge_short_width: float = 3.0
+
+    def normalized(self) -> CueOptions:
+        opts = replace(self)
+        opts.max_line_width = max(6.0, float(opts.max_line_width))
+        opts.max_lines = max(1, int(opts.max_lines))
+        opts.max_cue_width = max(
+            opts.max_line_width, float(opts.max_cue_width)
+        )
+        opts.max_cue_width = min(
+            opts.max_cue_width, opts.max_line_width * opts.max_lines
+        )
+        opts.min_duration = max(0.1, float(opts.min_duration))
+        opts.max_duration = max(opts.min_duration, float(opts.max_duration))
+        return opts
+
+
+# --- 1. 正規化 ------------------------------------------------------------
+
+
+def _is_dup(prev: Word, cur: Word) -> bool:
+    """Whisper のループ hallucination かどうかを判定する。
+
+    同じ語が連続して現れるだけでは不十分 (「いい」「ますます」は正当)。
+    ・複数文字の語がすき間なく繰り返す → ループ
+    ・1文字の語が *同じ開始時刻* で繰り返す → ループ
+    の両方を対象にする。
+    """
+    if cur.text != prev.text:
+        return False
+    if len(cur.text) > 1:
+        return cur.start <= prev.end + 0.25
+    return abs(cur.start - prev.start) <= 0.05
+
+
+def _drop_repeated_blocks(words: list[Word], max_block: int = 12) -> list[Word]:
+    """同じ語句ブロックが即座に繰り返されたら, 2回目以降を捨てる。"""
+    out: list[Word] = []
+    for w in words:
+        out.append(w)
+        n = len(out)
+        for size in range(2, min(max_block, n // 2) + 1):
+            first = out[n - 2 * size : n - size]
+            second = out[n - size :]
+            if [x.text for x in first] != [x.text for x in second]:
+                continue
+            # 全部同じ文字の繰り返し (「あああ…」) は正当な発話なので残す
+            if len({x.text for x in first}) < 2:
+                continue
+            # 2ブロック目が1ブロック目の直後にある場合のみループとみなす
+            if second[0].start <= first[-1].end + 0.5:
+                del out[n - size :]
+                break
+    return out
+
+
+def clean_words(words: list[Word]) -> list[Word]:
+    """空白・重複・時刻の逆行をならす。"""
+    out: list[Word] = []
+    for w in words:
+        text = w.text
+        if not text:
+            continue
+        if looks_japanese(text):
+            text = text.replace(" ", "").replace("\u3000", "")
+        else:
+            text = " ".join(text.split())
+        if not text:
+            continue
+        start = max(0.0, float(w.start))
+        end = max(start, float(w.end))
+        if out:
+            prev = out[-1]
+            if _is_dup(prev, w):
+                prev.end = max(prev.end, end)
+                continue
+            # 時刻の逆行を防ぐ
+            if start < prev.end - 0.02:
+                start = prev.end
+                end = max(start, end)
+        out.append(Word(start=start, end=end, text=text, prob=w.prob))
+    return _drop_repeated_blocks(out)
+
+
+# --- 2. 文分割 ------------------------------------------------------------
+
+
+def split_sentences(words: list[Word], opts: CueOptions) -> list[list[Word]]:
+    """文末記号・無音・長さで文に切る。"""
+    sentences: list[list[Word]] = []
+    cur: list[Word] = []
+    for i, w in enumerate(words):
+        cur.append(w)
+        nxt = words[i + 1] if i + 1 < len(words) else None
+        gap = (nxt.start - w.end) if nxt else float("inf")
+        width = sum(text_width(x.text) for x in cur)
+        dur = cur[-1].end - cur[0].start
+
+        ended = is_sentence_end(w.text)
+        # 「〜。」の直後に閉じ括弧が続く場合はまだ文末ではない
+        if ended and nxt is not None and nxt.text[:1] in "」』）】〉》〕｝”’":
+            ended = False
+
+        # 短い断片では切らない ("まず、" だけの字幕を作らない)。
+        # ただし長い無音なら, 短くても文の区切りとみなす。
+        gap_split = gap >= opts.sentence_gap and (
+            width >= opts.min_cue_width or gap >= opts.sentence_gap * 2
+        )
+
+        if (
+            ended
+            or gap_split
+            or width >= opts.max_sentence_width
+            or dur >= opts.max_sentence_duration
+        ):
+            sentences.append(cur)
+            cur = []
+    if cur:
+        sentences.append(cur)
+    return sentences
+
+
+# --- 3. キュー分割 --------------------------------------------------------
+
+
+@dataclass
+class _Piece:
+    """文節1つと, それが占める単語の範囲。"""
+
+    text: str
+    width: float
+    word_from: int
+    word_to: int
+
+
+def _pieces(sentence: list[Word]) -> list[_Piece]:
+    """文を文節に分け, 各文節を単語インデックスに対応づける。"""
+    joined = "".join(w.text for w in sentence)
+    if not joined:
+        return []
+
+    # 文字位置 → 単語インデックス
+    char_to_word: list[int] = []
+    for idx, w in enumerate(sentence):
+        char_to_word.extend([idx] * len(w.text))
+    if len(char_to_word) != len(joined):
+        return [
+            _Piece(
+                text=joined,
+                width=text_width(joined),
+                word_from=0,
+                word_to=len(sentence) - 1,
+            )
+        ]
+
+    out: list[_Piece] = []
+    for c in chunk_bunsetsu(joined):
+        if c.start >= len(char_to_word) or c.end <= c.start:
+            continue
+        out.append(
+            _Piece(
+                text=c.text,
+                width=c.width,
+                word_from=char_to_word[c.start],
+                word_to=char_to_word[min(c.end, len(joined)) - 1],
+            )
+        )
+    return out
+
+
+def split_into_cues(sentence: list[Word], opts: CueOptions) -> list[list[Word]]:
+    """1文を字幕1枚に収まる単位へ分割する。
+
+    幅と時間だけでなく、読点のあとのポーズでも切る。"""
+    if not sentence:
+        return []
+    pieces = _pieces(sentence)
+    if not pieces:
+        return [sentence]
+
+    groups: list[list[_Piece]] = []
+    cur: list[_Piece] = []
+    for p in pieces:
+        if cur:
+            w = sum(x.width for x in cur)
+            start_t = sentence[cur[0].word_from].start
+            end_t = sentence[cur[-1].word_to].end
+            gap = sentence[p.word_from].start - end_t
+            too_wide = w + p.width > opts.max_cue_width
+            too_long = (max(end_t, sentence[p.word_to].end) - start_t) > opts.max_duration
+            # 読点のあとにポーズがあれば切る。ただし短すぎる断片は作らない
+            comma_break = (
+                gap >= opts.comma_gap
+                and cur[-1].text[-1:] in COMMA
+                and w >= opts.comma_break_min
+                and (w + p.width) > opts.comma_break_min
+            )
+            if too_wide or too_long or comma_break:
+                groups.append(cur)
+                cur = []
+        cur.append(p)
+    if cur:
+        groups.append(cur)
+
+    groups = _repair_fragments(groups, sentence, opts)
+
+    out: list[list[Word]] = []
+    for g in groups:
+        i = g[0].word_from
+        j = g[-1].word_to
+        out.append(sentence[i : j + 1])
+    return [s for s in out if s]
+
+
+def _group_width(group: list[_Piece]) -> float:
+    return sum(p.width for p in group)
+
+
+def _repair_fragments(
+    groups: list[list[_Piece]], sentence: list[Word], opts: CueOptions
+) -> list[list[_Piece]]:
+    """短すぎる断片 ("まず、" "すると、" など) を隣のキューに吸収する。"""
+    if len(groups) < 2:
+        return groups
+
+    def fits(a: list[_Piece], b: list[_Piece]) -> bool:
+        if _group_width(a) + _group_width(b) > opts.max_cue_width:
+            return False
+        span = sentence[b[-1].word_to].end - sentence[a[0].word_from].start
+        return span <= opts.max_duration
+
+    merged: list[list[_Piece]] = []
+    for g in groups:
+        if merged and _group_width(g) < opts.min_cue_width and fits(merged[-1], g):
+            merged[-1] = merged[-1] + g
+            continue
+        merged.append(g)
+
+    # 先頭が短い場合は次と結合する
+    if (
+        len(merged) >= 2
+        and _group_width(merged[0]) < opts.min_cue_width
+        and fits(merged[0], merged[1])
+    ):
+        merged[0] = merged[0] + merged[1]
+        merged.pop(1)
+    return merged
+
+
+# --- 4. タイミング補正 ----------------------------------------------------
+
+
+def refine_timing(cues: list[Cue], opts: CueOptions) -> list[Cue]:
+    """表示開始・終了時刻を読みやすさと「前出し防止」の両立点に寄せる。"""
+    n = len(cues)
+    for cue in cues:
+        cue.start = max(0.0, cue.start - max(0.0, opts.lead_in))
+
+    for i, cue in enumerate(cues):
+        start = cue.start
+        end = cue.end
+
+        # 読み速度を満たす長さまで終端を伸ばす
+        need = cue.width / opts.max_cps if opts.max_cps > 0 else 0.0
+        end = max(end, start + max(opts.min_duration, need))
+        end = min(end, start + opts.max_duration)
+        # 発話後の余韻
+        end += opts.tail
+        # 直前の字幕と重ならないようにする
+        if i > 0:
+            start = max(start, cues[i - 1].end + opts.min_gap)
+            end = max(end, start + 0.2)
+        cue.start, cue.end = start, end
+
+    # 重なりを解消する。後ろのキューを優先し, 前を詰める
+    for i in range(n - 1):
+        a, b = cues[i], cues[i + 1]
+        limit = b.start - opts.min_gap
+        if a.end > limit:
+            a.end = max(a.start + 0.25, limit)
+        b.start = max(b.start, a.end + opts.min_gap)
+
+    # 下限保証
+    for cue in cues:
+        if cue.end - cue.start < 0.2:
+            cue.end = cue.start + 0.2
+    return cues
+
+
+def merge_short_cues(cues: list[Cue], opts: CueOptions) -> list[Cue]:
+    """極端に短い字幕を隣に吸収してちらつきを減らす。"""
+    out: list[Cue] = []
+    for cue in cues:
+        if (
+            out
+            and cue.width <= opts.merge_short_width
+            and out[-1].width + cue.width <= opts.max_cue_width
+            and cue.start - out[-1].end <= 0.6
+        ):
+            prev = out[-1]
+            merged = prev.text + cue.text
+            prev.end = max(prev.end, cue.end)
+            prev.lines = wrap_text(merged, opts.max_line_width, opts.max_lines)
+            continue
+        out.append(cue)
+    return out
+
+
+# --- 5. まとめ ------------------------------------------------------------
+
+
+def _merge_fragment_cues(cues: list[Cue], opts: CueOptions) -> list[Cue]:
+    """文単位で切った結果できた短い断片を, 隣のキューと結合する。
+
+    "まず、" "また、" のような短い導入句が単独で1枚の字幕になると
+    ちらつきの原因になるため, 直後のキューに吸収する。
+    """
+    if len(cues) < 2:
+        return cues
+
+    def can_merge(a: Cue, b: Cue, max_gap: float = 0.35) -> bool:
+        return (
+            a.width + b.width <= opts.max_cue_width
+            and b.start - a.end <= max_gap
+            and max(a.end, b.end) - a.start <= opts.max_duration
+        )
+
+    def merged(a: Cue, b: Cue) -> Cue:
+        return Cue(
+            start=a.start,
+            end=max(a.end, b.end),
+            lines=wrap_text(a.text + b.text, opts.max_line_width, opts.max_lines),
+        )
+
+    out: list[Cue] = []
+    for cue in cues:
+        # 直前のキューが短い断片なら, こちらに吸収する (前方結合)
+        if out and out[-1].width < opts.min_cue_width and can_merge(out[-1], cue):
+            out[-1] = merged(out[-1], cue)
+            continue
+        out.append(cue)
+
+    # 末尾に残った断片は直前と結合する (後方結合)
+    if len(out) >= 2 and out[-1].width < opts.min_cue_width:
+        tail = out.pop()
+        if can_merge(out[-1], tail, max_gap=0.6):
+            out[-1] = merged(out[-1], tail)
+        else:
+            out.append(tail)
+    return out
+
+
+def build_cues(words: list[Word], opts: CueOptions | None = None) -> list[Cue]:
+    """単語列から最終的な字幕キュー列を作る。"""
+    opts = (opts or CueOptions()).normalized()
+    words = clean_words(words)
+    if not words:
+        return []
+
+    cues: list[Cue] = []
+    for sentence in split_sentences(words, opts):
+        for group in split_into_cues(sentence, opts):
+            text = "".join(w.text for w in group)
+            cues.append(
+                Cue(
+                    start=group[0].start,
+                    end=max(w.end for w in group),
+                    lines=wrap_text(text, opts.max_line_width, opts.max_lines),
+                )
+            )
+
+    cues = _merge_fragment_cues(cues, opts)
+    cues = refine_timing(cues, opts)
+    cues = merge_short_cues(cues, opts)
+    return [c for c in cues if c.lines]

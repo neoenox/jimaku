@@ -139,6 +139,9 @@ def _add_common(sp: argparse.ArgumentParser) -> None:
     g.add_argument("--crf", type=int, default=18, help="焼き込み時の画質 (小さいほど高画質)")
     g.add_argument("--preset", default="medium", help="x264 プリセット")
     g.add_argument("--dump-json", action="store_true", help="単語タイムスタンプ込みの JSON も出力")
+    g.add_argument(
+        "--no-overwrite", action="store_true", help="既存の字幕ファイルを上書きしない"
+    )
     g.add_argument("-q", "--quiet", action="store_true", help="進捗表示を抑制")
 
 
@@ -232,6 +235,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         outdir=Path(args.outdir) if args.outdir else None,
         suffix=args.suffix,
         dump_json=args.dump_json,
+        overwrite=not args.no_overwrite,
     )
 
     total = len(inputs)
@@ -260,6 +264,18 @@ def cmd_run(args: argparse.Namespace) -> int:
         if media and media.duration:
             res_line += f" / {_fmt_time(media.duration)} の音声を {result.elapsed:.1f}s で処理"
         print(_c(res_line, "32"))
+        issues = getattr(result, "issues", {}) or {}
+        if issues.get("too_short") or issues.get("too_fast"):
+            print(
+                _c(
+                    f"  注意: 発話が速く/短く、制約を満たせない字幕が "
+                    f"{issues.get('too_short', 0)} 枚 (短すぎ) / "
+                    f"{issues.get('too_fast', 0)} 枚 (速すぎ) あります。"
+                    " --max-cps や --min-duration を緩めるか、"
+                    "--max-cue-width を広げてください。",
+                    "33",
+                )
+            )
         for kind, path in result.files.items():
             print(f"  → {path}  ({kind})")
 
@@ -352,10 +368,37 @@ def cmd_doctor(_: argparse.Namespace) -> int:
     return 0 if ok else 1
 
 
+LOOPBACK = {"127.0.0.1", "localhost", "::1"}
+
+
 def cmd_serve(args: argparse.Namespace) -> int:
+    import secrets
+
     import uvicorn
 
     from .server import create_app
+
+    token = args.token
+    if args.host not in LOOPBACK:
+        # 外部公開はトークン必須。無ければ生成して表示する（無認証公開はさせない）
+        if not token:
+            token = secrets.token_urlsafe(24)
+            print(
+                _c("外部公開のためアクセストークンを自動生成しました:", "33"),
+                file=sys.stderr,
+            )
+            print(f"  token: {token}", file=sys.stderr)
+            print(
+                f"  URL  : http://<このPCのIP>:{args.port}/?token={token}",
+                file=sys.stderr,
+            )
+        print(
+            _c(
+                "警告: LAN に公開しています。信頼できるネットワークでのみ使用してください。",
+                "33",
+            ),
+            file=sys.stderr,
+        )
 
     app = create_app(
         default_model=args.model,
@@ -363,8 +406,15 @@ def cmd_serve(args: argparse.Namespace) -> int:
         default_language=None if args.language == "auto" else args.language,
         burn=args.burn,
         device=args.device,
+        token=token,
+        max_upload_bytes=int(args.max_upload_mb * 1024 * 1024),
+        max_queue=args.max_queue,
+        keep_jobs=args.keep_jobs,
+        ttl_hours=args.ttl_hours,
+        extra_hosts=[args.host, *args.allow_host],
     )
-    url = f"http://{args.host}:{args.port}"
+    base = f"http://{args.host}:{args.port}"
+    url = f"{base}/?token={token}" if token else base
     print(_c(f"jimaku Web UI: {url}", "1;36"))
     if args.open:
         import webbrowser
@@ -410,6 +460,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument("-l", "--language", default="ja")
     p_serve.add_argument("-o", "--outdir", default=None)
     p_serve.add_argument("--burn", action="store_true", help="既定で焼き込みも行う")
+    g = p_serve.add_argument_group("セキュリティ / 制限")
+    g.add_argument(
+        "--token",
+        default=None,
+        help="アクセストークン (ループバック以外で公開する場合は必須。未指定なら自動生成)",
+    )
+    g.add_argument(
+        "--allow-host",
+        action="append",
+        default=[],
+        metavar="HOST",
+        help="Host ヘッダ検証で追加許可するホスト名 (例: jimaku.example.com)",
+    )
+    g.add_argument("--max-upload-mb", type=int, default=4096, help="1ファイルの上限 (MB)")
+    g.add_argument("--max-queue", type=int, default=8, help="待機ジョブの上限")
+    g.add_argument("--keep-jobs", type=int, default=20, help="保持する完了ジョブ数")
+    g.add_argument("--ttl-hours", type=float, default=24.0, help="完了ジョブの保持時間")
     p_serve.set_defaults(func=cmd_serve)
 
     return parser

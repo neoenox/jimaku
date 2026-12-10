@@ -151,13 +151,9 @@ def probe(path: Path) -> MediaInfo:
     return info
 
 
-def decode_audio(path: Path, *, sample_rate: int = SAMPLE_RATE) -> np.ndarray:
-    """音声を 16kHz モノラル float32 でデコードする。"""
-    import numpy as np
-
-    ffmpeg = _which("ffmpeg")
-    cmd = [
-        ffmpeg,
+def _ffmpeg_pcm_command(path: Path, sample_rate: int) -> list[str]:
+    return [
+        _which("ffmpeg"),
         "-nostdin",
         "-v",
         "error",
@@ -176,16 +172,77 @@ def decode_audio(path: Path, *, sample_rate: int = SAMPLE_RATE) -> np.ndarray:
         "pcm_f32le",
         "pipe:1",
     ]
-    proc = subprocess.run(cmd, capture_output=True, check=False)
-    if proc.returncode != 0:
-        raise RuntimeError(
-            f"音声を抽出できませんでした: {path}\n"
-            f"{proc.stderr.decode('utf-8', 'replace')[:500]}"
+
+
+def decode_audio(
+    path: Path,
+    *,
+    sample_rate: int = SAMPLE_RATE,
+    duration: float | None = None,
+) -> np.ndarray:
+    """音声を 16kHz モノラル float32 でデコードする。
+
+    メモリについて:
+      ffmpeg の出力を ``capture_output`` で一括取得すると,
+      バイト列と numpy 配列が同時に存在してピークが約2倍になる。
+      ここでは ``duration`` から必要サンプル数を事前確保して
+      ストリーミングで書き込み, 余計なコピーを作らない。
+
+      16kHz/mono/float32 は 1時間あたり約 230MB。
+    """
+    import numpy as np
+
+    expected = int(max(0.0, duration or 0.0) * sample_rate)
+    # 余裕をみて確保 (足りなければ伸ばす)
+    capacity = expected + sample_rate if expected else 0
+    buf = np.empty(capacity, dtype=np.float32) if capacity else np.empty(0, dtype=np.float32)
+    filled = 0
+    carry = b""
+
+    # stderr はパイプではなく一時ファイルへ逃がす (パイプ詰まりによるデッドロック回避)
+    with tempfile.TemporaryFile() as err:
+        proc = subprocess.Popen(
+            _ffmpeg_pcm_command(path, sample_rate),
+            stdout=subprocess.PIPE,
+            stderr=err,
         )
-    audio = np.frombuffer(proc.stdout, dtype=np.float32)
-    if audio.size == 0:
+        if proc.stdout is None:  # パイプ生成に失敗した場合
+            proc.kill()
+            raise RuntimeError(f"ffmpeg の出力を開けませんでした: {path}")
+        try:
+            while True:
+                chunk = proc.stdout.read(1 << 20)
+                if not chunk:
+                    break
+                data = carry + chunk
+                usable = (len(data) // 4) * 4
+                carry = data[usable:]
+                if not usable:
+                    continue
+                part = np.frombuffer(data[:usable], dtype=np.float32)
+                need = filled + part.size
+                if need > buf.size:
+                    grown = np.empty(
+                        max(need, max(buf.size * 2, 1 << 20)), dtype=np.float32
+                    )
+                    grown[:filled] = buf[:filled]
+                    buf = grown
+                buf[filled:need] = part
+                filled = need
+        finally:
+            proc.stdout.close()
+            code = proc.wait()
+
+        if code != 0:
+            err.seek(0)
+            detail = err.read().decode("utf-8", "replace")[:500]
+            raise RuntimeError(
+                f"音声を抽出できませんでした: {path}\n{detail}"
+            )
+
+    if filled == 0:
         raise RuntimeError(f"音声トラックが空です: {path}")
-    return audio.copy()
+    return buf[:filled]
 
 
 def extract_audio_wav(path: Path, out_dir: Path | None = None) -> Path:

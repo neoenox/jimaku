@@ -160,13 +160,16 @@ class Transcriber:
 
     # -- モデル --------------------------------------------------------
 
+    def _cache_key(self) -> tuple[str, str, str]:
+        return (self.model_id, self.device, self.compute_type)
+
     def load(self) -> object:
         if self._model is not None:
             return self._model
-        key = (self.model_id, self.device, self.compute_type)
-        cached = _MODEL_CACHE.get(key)
+
+        cached = _MODEL_CACHE.get(self._cache_key())
         if cached is not None:
-            logger.debug("モデルをキャッシュから再利用: %s", key)
+            logger.debug("モデルをキャッシュから再利用: %s", self._cache_key())
             self._model = cached
             return cached
 
@@ -215,8 +218,16 @@ class Transcriber:
             kwargs["compute_type"] = "int8"
             model = WhisperModel(self.model_id, **kwargs)
 
-        _MODEL_CACHE[key] = model
+        # フォールバック後の実際の device / compute_type でキャッシュする。
+        # (初期化前にキーを作ると GPU 用キーに CPU モデルが入ってしまう)
+        _MODEL_CACHE[self._cache_key()] = model
         self._model = model
+        logger.info(
+            "モデル準備完了: %s (device=%s, compute=%s)",
+            self.model_id,
+            self.device,
+            self.compute_type,
+        )
         return model
 
     # -- 認識 ----------------------------------------------------------

@@ -7,11 +7,12 @@ Windows のパス (``E:\\...``) は ffmpeg のフィルタ文字列でエスケ�
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import shutil
 import subprocess
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from .audio import _which
@@ -32,6 +33,52 @@ class BurnOptions:
 
 
 WINDOWS_FONT_DIR = Path("C:/Windows/Fonts")
+
+# 日本語字幕で使えるフォントの候補 (優先順)
+_FONT_CANDIDATES: list[tuple[str, tuple[str, ...]]] = [
+    ("Yu Gothic UI", ("YuGothR.ttc", "YuGothM.ttc", "YuGothB.ttc")),
+    ("Yu Gothic", ("YuGothR.ttc", "YuGothM.ttc")),
+    ("Meiryo UI", ("meiryo.ttc", "meiryoUI.ttc")),
+    ("Meiryo", ("meiryo.ttc",)),
+    ("BIZ UDPGothic", ("BIZ-UDGothicR.ttf", "BIZ-UDGothicB.ttf")),
+    ("Noto Sans JP", ("NotoSansJP-Regular.ttf", "NotoSansCJKjp-Regular.otf")),
+    ("MS Gothic", ("msgothic.ttc",)),
+]
+
+# fontconfig に任せる場合の最終フォールバック
+GENERIC_FALLBACK = "sans-serif"
+
+
+def installed_fonts() -> dict[str, bool]:
+    """既知の日本語フォントが存在するかを返す。"""
+    if not WINDOWS_FONT_DIR.is_dir():
+        return {}
+    names = {p.name.lower() for p in WINDOWS_FONT_DIR.iterdir() if p.is_file()}
+    return {
+        family: any(f.lower() in names for f in files)
+        for family, files in _FONT_CANDIDATES
+    }
+
+
+def resolve_font(requested: str) -> str:
+    """要求されたフォントが無ければ, 入っている日本語フォントへ差し替える。
+
+    Windows 以外 (Docker 等) では ``C:/Windows/Fonts`` が無いので,
+    libass/fontconfig に任せて要求名をそのまま返す。
+    """
+    found = installed_fonts()
+    if not found:
+        return requested
+    if found.get(requested):
+        return requested
+    for family, ok in found.items():
+        if ok:
+            logger.warning(
+                "フォント %r が見つからないため %r で描画します", requested, family
+            )
+            return family
+    logger.warning("日本語フォントが見つかりません。libass の既定フォントを使います")
+    return GENERIC_FALLBACK
 
 
 def _run(cmd: list[str], *, cwd: Path | None = None) -> subprocess.CompletedProcess[bytes]:
@@ -55,7 +102,9 @@ def burn_in(
     """ASS を生成して動画に焼き込む。"""
     opts = opts or BurnOptions()
     ffmpeg = _which("ffmpeg")
-    style = opts.style or SubtitleStyle()
+    base_style = opts.style or SubtitleStyle()
+    # 環境に無いフォントを指定されても描画できるようにする
+    style = replace(base_style, font=resolve_font(base_style.font))
 
     out.parent.mkdir(parents=True, exist_ok=True)
     tmpdir = Path(tempfile.mkdtemp(prefix="jimaku-burn-"))
@@ -67,11 +116,13 @@ def burn_in(
             newline="\n",
         )
 
-        vf = "subtitles=sub.ass"
-        if WINDOWS_FONT_DIR.is_dir():
-            vf += ":fontsdir=/Windows/Fonts"
+        def build_vf(use_fontsdir: bool) -> str:
+            vf = "subtitles=sub.ass"
+            if use_fontsdir and WINDOWS_FONT_DIR.is_dir():
+                vf += ":fontsdir=/Windows/Fonts"
+            return vf
 
-        def build_cmd(copy_audio: bool) -> list[str]:
+        def build_cmd(copy_audio: bool, use_fontsdir: bool = True) -> list[str]:
             c = [
                 ffmpeg,
                 "-nostdin",
@@ -81,7 +132,7 @@ def burn_in(
                 "-i",
                 str(video.resolve()),
                 "-vf",
-                vf,
+                build_vf(use_fontsdir),
                 "-c:v",
                 "libx264",
                 "-preset",
@@ -100,9 +151,9 @@ def burn_in(
             c += ["-stats_period", "1", str(out.resolve())]
             return c
 
-        def run(copy_audio: bool) -> subprocess.CompletedProcess[str]:
+        def run(copy_audio: bool, use_fontsdir: bool = True) -> subprocess.CompletedProcess[str]:
             return subprocess.run(
-                build_cmd(copy_audio),
+                build_cmd(copy_audio, use_fontsdir),
                 cwd=str(tmpdir),
                 capture_output=True,
                 check=False,
@@ -115,7 +166,15 @@ def burn_in(
             logger.info("音声のコピーに失敗したため AAC で再エンコードします")
             proc = run(False)
         if proc.returncode != 0:
+            # fontconfig 経由のフォント解決で失敗することがあるので,
+            # fontsdir を外して一度だけやり直す
+            logger.info("fontsdir 指定で失敗したため, 指定なしで再試行します")
+            proc = run(opts.copy_audio, use_fontsdir=False)
+        if proc.returncode != 0 or not out.is_file() or out.stat().st_size == 0:
             tail = (proc.stderr or "").strip().splitlines()[-12:]
+            # 中途半端な出力を残さない
+            with contextlib.suppress(OSError):
+                out.unlink(missing_ok=True)
             raise RuntimeError("字幕の焼き込みに失敗しました:\n" + "\n".join(tail))
         return out
     finally:

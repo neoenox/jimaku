@@ -78,6 +78,8 @@ class CueOptions:
     tail: float = 0.20
     min_gap: float = 0.05
     max_cps: float = 14.0
+    # これ未満の表示秒数になるくらいなら, 隣のキューと結合する
+    min_readable: float = 0.7
 
     # 分割のしきい値
     sentence_gap: float = 0.55
@@ -344,41 +346,109 @@ def _repair_fragments(
 # --- 4. タイミング補正 ----------------------------------------------------
 
 
-def refine_timing(cues: list[Cue], opts: CueOptions) -> list[Cue]:
-    """表示開始・終了時刻を読みやすさと「前出し防止」の両立点に寄せる。"""
+def _apply_ends(cues: list[Cue], opts: CueOptions) -> None:
+    """発話時刻を動かさずに, 各キューの終端だけを決める。
+
+    終端は「発話終了 + tail」を基本に, 最低表示時間と最大読み速度を
+    満たす長さまで伸ばす。ただし次のキューとは重ならず,
+    max_duration も超えない。**次のキューの開始時刻は一切動かさない。**
+    """
     n = len(cues)
+    for i, cue in enumerate(cues):
+        start = cue.start
+        speech_end = cue.end
+
+        need = cue.width / opts.max_cps if opts.max_cps > 0 else 0.0
+        target = max(speech_end + opts.tail, start + max(opts.min_duration, need))
+        # 上限は tail 込みで max_duration に収める
+        end = min(target, start + opts.max_duration)
+        # 次の字幕と重ならない位置までしか出せない
+        if i + 1 < n:
+            end = min(end, cues[i + 1].start - opts.min_gap)
+        # ゼロ長だけは防ぐ (これ以上伸ばすと重なりを生む)
+        cue.end = max(end, start + 0.12)
+
+
+def _merge_too_fast(cues: list[Cue], opts: CueOptions) -> list[Cue]:
+    """読む時間が取れないほど詰まったキューを結合する。
+
+    短い発話が連続する会話では, 「1枚ずつ出して次の開始を遅らせる」と
+    字幕が発話からずれる。発話時刻を守る代わりに, ここで1枚にまとめる。
+    """
+    changed = True
+    while changed and len(cues) > 1:
+        changed = False
+        out: list[Cue] = []
+        for cue in cues:
+            if out:
+                prev = out[-1]
+                crowded = (cue.start - prev.start) < opts.min_readable
+                short_prev = prev.end - prev.start < opts.min_readable
+                span = max(prev.end, cue.end) - prev.start
+                if (
+                    short_prev
+                    and crowded
+                    and prev.width + cue.width <= opts.max_cue_width
+                    and span <= opts.max_duration
+                ):
+                    out[-1] = Cue(
+                        start=prev.start,
+                        end=max(prev.end, cue.end),
+                        lines=wrap_text(
+                            prev.text + cue.text,
+                            opts.max_line_width,
+                            opts.max_lines,
+                        ),
+                    )
+                    changed = True
+                    continue
+            out.append(cue)
+        cues = out
+    return cues
+
+
+def timing_issues(cues: list[Cue], opts: CueOptions) -> dict[str, int]:
+    """制約を満たせなかったキューの件数を返す。
+
+    「どうしても読めない / 短すぎる」場合に黙って劣化させず,
+    呼び出し側で警告できるようにするためのもの。
+    """
+    too_short = 0
+    too_fast = 0
+    for cue in cues:
+        dur = cue.end - cue.start
+        if dur + 1e-6 < opts.min_duration:
+            too_short += 1
+        if opts.max_cps > 0 and cue.cps > opts.max_cps + 1e-6:
+            too_fast += 1
+    return {"too_short": too_short, "too_fast": too_fast}
+
+
+def refine_timing(cues: list[Cue], opts: CueOptions) -> list[Cue]:
+    """表示開始・終了時刻を決める。
+
+    設計方針:
+      1. **開始時刻は発話のまま** — 前の字幕の都合で後ろへずらさない。
+         ずらすと「遅出し」になり, 前出しを避けた意味がなくなる。
+      2. **終了時刻を前から詰める** — 重なりは常に手前側で解消する。
+      3. **読めないほど詰まったら結合する** — 速度制約を発話時刻より
+         優先しない (:func:`_merge_too_fast`)。
+    """
+    if not cues:
+        return cues
+
+    # 1. 開始時刻を発話にアンカーする
     for cue in cues:
         cue.start = max(0.0, cue.start - max(0.0, opts.lead_in))
 
-    for i, cue in enumerate(cues):
-        start = cue.start
-        end = cue.end
+    # 2. 終端を決める (開始は動かさない)
+    _apply_ends(cues, opts)
 
-        # 読み速度を満たす長さまで終端を伸ばす
-        need = cue.width / opts.max_cps if opts.max_cps > 0 else 0.0
-        end = max(end, start + max(opts.min_duration, need))
-        end = min(end, start + opts.max_duration)
-        # 発話後の余韻
-        end += opts.tail
-        # 直前の字幕と重ならないようにする
-        if i > 0:
-            start = max(start, cues[i - 1].end + opts.min_gap)
-            end = max(end, start + 0.2)
-        cue.start, cue.end = start, end
-
-    # 重なりを解消する。後ろのキューを優先し, 前を詰める
-    for i in range(n - 1):
-        a, b = cues[i], cues[i + 1]
-        limit = b.start - opts.min_gap
-        if a.end > limit:
-            a.end = max(a.start + 0.25, limit)
-        b.start = max(b.start, a.end + opts.min_gap)
-
-    # 下限保証
-    for cue in cues:
-        if cue.end - cue.start < 0.2:
-            cue.end = cue.start + 0.2
-    return cues
+    # 3. 読めないほど詰まっていたら結合して作り直す
+    merged = _merge_too_fast(cues, opts)
+    if len(merged) != len(cues):
+        _apply_ends(merged, opts)
+    return merged
 
 
 def merge_short_cues(cues: list[Cue], opts: CueOptions) -> list[Cue]:

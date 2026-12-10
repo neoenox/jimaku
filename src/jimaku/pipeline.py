@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -12,12 +13,22 @@ from pathlib import Path
 from .asr import DEFAULT_MODEL, TranscribeOptions, Transcriber
 from .audio import AUDIO_SUFFIXES, MediaInfo, decode_audio, probe
 from .burn import BurnOptions, burn_in, embed_softsub
-from .cue import Cue, CueOptions, Word, build_cues
+from .cue import Cue, CueOptions, Word, build_cues, timing_issues
 from .subtitle import SubtitleStyle, reading_speed, total_chars, write_subtitle
 
 logger = logging.getLogger(__name__)
 
 ProgressCB = Callable[[float, str], None]
+
+
+class CancelledError(RuntimeError):
+    """利用者が処理を中断したことを表す。"""
+
+
+def _check_cancel(opts: RunOptions) -> None:
+    event = opts.cancel_event
+    if event is not None and event.is_set():
+        raise CancelledError("処理を中断しました")
 
 
 @dataclass
@@ -44,6 +55,7 @@ class RunOptions:
     burn_suffix: str = ".hardsub"
     overwrite: bool = True
     dump_json: bool = False
+    cancel_event: threading.Event | None = None
 
 
 @dataclass
@@ -55,6 +67,7 @@ class RunResult:
     words: int = 0
     elapsed: float = 0.0
     language: str | None = None
+    issues: dict[str, int] = field(default_factory=dict)
 
     @property
     def cue_count(self) -> int:
@@ -70,9 +83,13 @@ class RunResult:
 
 
 def _out_base(video: Path, opts: RunOptions) -> Path:
-    base_dir = opts.outdir if opts.outdir else video.parent
-    stem = video.stem + (opts.suffix or "")
-    return base_dir / stem
+    base_dir = (opts.outdir if opts.outdir else video.parent).resolve()
+    stem = Path(video.stem + (opts.suffix or "")).name
+    base = (base_dir / stem).resolve()
+    # 出力が出力先ディレクトリの外へ出ないことを保証する
+    if base_dir != base.parent and base_dir not in base.parents:
+        raise RuntimeError(f"出力先が不正です: {base}")
+    return base
 
 
 def _burn_container(video: Path) -> str:
@@ -94,6 +111,7 @@ def run_video(
     started = time.perf_counter()
     report = progress or (lambda *_: None)
 
+    _check_cancel(opts)
     report(0.01, "メディアを解析中")
     media = probe(video)
     if not media.has_audio:
@@ -101,8 +119,9 @@ def run_video(
     if not media.has_video and video.suffix.lower() not in AUDIO_SUFFIXES:
         logger.warning("映像ストリームが見つかりません: %s", video.name)
 
+    _check_cancel(opts)
     report(0.05, "音声を抽出中")
-    audio = decode_audio(video)
+    audio = decode_audio(video, duration=media.duration or None)
 
     transcriber = Transcriber(
         opts.model,
@@ -113,6 +132,8 @@ def run_video(
     transcriber.load()
 
     def asr_progress(frac: float, msg: str) -> None:
+        # セグメント単位で中断要求を見る
+        _check_cancel(opts)
         report(0.10 + 0.65 * frac, msg)
 
     words: list[Word] = transcriber.transcribe(
@@ -127,11 +148,13 @@ def run_video(
         progress=asr_progress,
     )
 
+    _check_cancel(opts)
     report(0.78, "字幕を組み立て中")
     cues = build_cues(words, opts.cue)
     if not cues:
         raise RuntimeError("字幕を生成できませんでした (音声が検出されませんでした)")
 
+    _check_cancel(opts)
     report(0.84, "字幕ファイルを書き出し中")
     base = _out_base(video, opts)
     base.parent.mkdir(parents=True, exist_ok=True)
@@ -139,15 +162,25 @@ def run_video(
     height = media.display_height or 1080
 
     files: dict[str, Path] = {}
+    skipped: list[str] = []
     for fmt in opts.formats:
         ext = fmt.lower().lstrip(".")
         path = base.with_name(f"{base.name}.{ext}")
+        if path.exists() and not opts.overwrite:
+            skipped.append(ext)
+            continue
         write_subtitle(
             path, cues, ext, width=width, height=height, style=opts.style
         )
         files[ext] = path
+    if skipped:
+        logger.warning(
+            "既存ファイルを上書きしませんでした (%s)。上書きするには --overwrite を指定してください。",
+            ", ".join(skipped),
+        )
 
     if opts.burn:
+        _check_cancel(opts)
         report(0.88, "字幕を焼き込み中")
         out = base.with_name(f"{base.name}{opts.burn_suffix}{_burn_container(video)}")
         burn_in(
@@ -161,6 +194,7 @@ def run_video(
         files["hardsub"] = out
 
     if opts.softsub:
+        _check_cancel(opts)
         report(0.94, "字幕トラックを埋め込み中")
         ext = _burn_container(video)
         out = base.with_name(f"{base.name}.softsub{ext}")
@@ -203,6 +237,15 @@ def run_video(
         )
         files["json"] = dump
 
+    issues = timing_issues(cues, opts.cue)
+    if issues["too_short"] or issues["too_fast"]:
+        logger.warning(
+            "制約を満たせない字幕があります: 短すぎ %d 枚 / 速すぎ %d 枚"
+            " (結合や分割では解決できませんでした)",
+            issues["too_short"],
+            issues["too_fast"],
+        )
+
     elapsed = time.perf_counter() - started
     report(1.0, "完了")
     logger.info(
@@ -221,4 +264,5 @@ def run_video(
         words=len(words),
         elapsed=elapsed,
         language=opts.language,
+        issues=issues,
     )

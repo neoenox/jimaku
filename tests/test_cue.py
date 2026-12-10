@@ -4,7 +4,14 @@ import itertools
 
 import pytest
 
-from jimaku.cue import CueOptions, Word, build_cues, clean_words, split_sentences
+from jimaku.cue import (
+    CueOptions,
+    Word,
+    build_cues,
+    clean_words,
+    split_sentences,
+    timing_issues,
+)
 
 
 def w(text: str, start: float, end: float) -> Word:
@@ -240,3 +247,65 @@ def test_cue_never_starts_before_its_first_word() -> None:
         first = words[pos]
         assert cue.start >= first.start - 0.05
         pos += n
+
+
+# --- P1: 「遅出し」の回帰テスト -------------------------------------------
+
+
+def _mimic(text: str, t0: float = 0.0, per: float = 0.12) -> list[Word]:
+    out: list[Word] = []
+    t = t0
+    for ch in text:
+        out.append(Word(start=round(t, 3), end=round(t + per, 3), text=ch))
+        t += per
+    return out
+
+
+def test_next_cue_start_is_never_delayed() -> None:
+    """短い発話が連続しても, 2枚目の開始を後ろへずらさない。
+
+    以前は min_duration で1枚目を伸ばし, そのぶん2枚目を遅らせていた（遅出し）。
+    """
+    words = _mimic("はい。") + _mimic("そうですね、たしかにそうだと思います。", 0.48)
+    opts = CueOptions(
+        min_duration=2.0, tail=0.4, max_cue_width=12, max_line_width=12
+    )
+    cues = build_cues(words, opts)
+    assert len(cues) >= 2
+    # 2枚目は発話開始 0.48 秒から表示される（遅れゼロ）
+    assert cues[1].start == pytest.approx(0.48, abs=0.02)
+
+
+def test_short_consecutive_utterances_are_merged() -> None:
+    """読めないほど詰まったら, 遅らせるのではなく1枚にまとめる。"""
+    words = _mimic("はい。") + _mimic("そうです。", 0.48)
+    cues = build_cues(words, CueOptions(min_duration=1.0, tail=0.2))
+    assert len(cues) == 1
+    assert cues[0].text == "はい。そうです。"
+    assert cues[0].start == pytest.approx(0.0, abs=0.01)
+
+
+def test_unreadable_cues_are_reported_not_silently_degraded() -> None:
+    words = _mimic("はい。") + _mimic("そうですね、たしかにそうだと思います。", 0.48)
+    opts = CueOptions(
+        min_duration=2.0, tail=0.4, max_cue_width=12, max_line_width=12
+    )
+    cues = build_cues(words, opts)
+    issues = timing_issues(cues, opts)
+    # 「はい。」は 0.43 秒しか出せない → 満たせないことを報告する
+    assert issues["too_short"] >= 1
+
+
+def test_no_cue_starts_before_speech_even_after_merging() -> None:
+    words = _mimic("はい。") + _mimic("そうです。", 0.48)
+    cues = build_cues(words, CueOptions())
+    assert all(c.start >= -1e-6 for c in cues)
+    assert cues[0].start == pytest.approx(0.0, abs=0.01)
+
+
+def test_max_duration_includes_tail() -> None:
+    """tail を足した結果が max_duration を超えないこと。"""
+    words = _mimic("あ" * 60, 0.0, per=0.1)
+    opts = CueOptions(max_duration=3.0, tail=0.5, max_cue_width=10, max_line_width=10)
+    cues = build_cues(words, opts)
+    assert all(c.duration <= 3.0 + 1e-6 for c in cues)

@@ -77,16 +77,50 @@
     </div>
     <div class="bar"><div class="bar-fill" id="bar"></div></div>
     <p class="job-msg" id="job-msg"></p>
+    <div class="actions" id="job-actions" hidden>
+      <button class="btn warn" id="btn-cancel" type="button">中断</button>
+      <button class="btn" id="btn-retry" type="button">もう一度実行</button>
+      <button class="btn ghost" id="btn-clear" type="button">閉じる</button>
+    </div>
     <div id="job-error" class="error" hidden></div>
+
     <div id="job-result" hidden>
       <div class="stats" id="stats"></div>
+      <p class="notice" id="job-notice" hidden></p>
       <div class="downloads" id="downloads"></div>
-      <div class="preview" id="preview"></div>
+
+      <h2 class="sect" id="preview-title">プレビュー</h2>
+      <div class="preview-wrap" id="preview-wrap">
+        <div class="stage" id="stage">
+          <video id="player" controls preload="metadata"></video>
+          <div class="sub-overlay" id="sub-overlay"></div>
+          <div class="safe-area" id="safe-area" hidden></div>
+        </div>
+        <div class="preview-controls">
+          <button class="chip" id="ch-vertical" type="button">縦動画 (9:16)</button>
+          <button class="chip" id="ch-safe" type="button">セーフエリア</button>
+          <label class="inline">文字サイズ
+            <input type="range" id="prev-font" min="50" max="140" step="5" value="100">
+          </label>
+          <label class="inline">位置
+            <input type="range" id="prev-pos" min="2" max="40" step="1" value="6">
+          </label>
+        </div>
+        <p class="hint">焼き込みには「設定」のスタイルが使われます。ここでの調整は確認用です。</p>
+      </div>
+
+      <h2 class="sect" id="edit-title">字幕の修正</h2>
+      <p class="hint">認識ミスを直せます。保存すると SRT / VTT / TXT / ASS を書き直します（焼き込み動画は再生成が必要）。</p>
+      <div class="editor" id="editor"></div>
+      <div class="editor-actions">
+        <button class="btn primary" id="btn-save" type="button">保存して字幕を更新</button>
+        <span class="save-msg" id="save-msg"></span>
+      </div>
     </div>
   </section>
 
   <section class="history" id="history" hidden>
-    <h2>履歴</h2>
+    <h2 class="sect">履歴</h2>
     <div id="history-list"></div>
   </section>
 </main>

@@ -48,6 +48,8 @@ class Job:
     source: Path | None = None
     mode: str = "full"  # full = 認識から / burn = 焼き込みのみ
     cancel: threading.Event = field(default_factory=threading.Event)
+    #: 削除要求済み。ワーカーが止まるまでファイルは消さない。
+    delete_requested: bool = False
 
     @property
     def finished(self) -> bool:

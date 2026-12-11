@@ -144,11 +144,12 @@ class JobService:
             raise Conflict(str(exc)) from exc
 
     def delete(self, job_id: str) -> str:
-        job = self.get(job_id)
-        if job.status == RUNNING:
-            self.store.cancel(job_id)
-        self.store.drop(job_id)
-        self.store.prune()
+        """ジョブを削除する。実行中ならワーカー停止後にファイルを消す。"""
+        self.get(job_id)  # 存在確認 (404)
+        try:
+            self.store.request_delete(job_id)
+        except KeyError as exc:
+            raise NotFound("ジョブが見つかりません") from exc
         return job_id
 
     # -- 字幕 / スタイル -----------------------------------------------

@@ -222,3 +222,97 @@ def test_delete_twice_is_404(client: TestClient, sample_mp4: Path, gate: dict) -
     wait_status(client, job_id)
     assert client.delete(f"/api/jobs/{job_id}", headers=auth()).status_code == 200
     assert client.delete(f"/api/jobs/{job_id}", headers=auth()).status_code == 404
+
+
+# --- 削除とワーカーの競合 (Issue #1) -------------------------------------
+
+
+def test_delete_while_running_defers_file_removal(
+    client: TestClient, sample_mp4: Path, gate: dict
+) -> None:
+    """実行中の DELETE は即座にファイルを消さない。
+
+    ワーカーが同じ作業ディレクトリへ書き込んでいる最中に rmtree すると,
+    入力の読み取り中に消えたり, 削除後に出力が作り直されたりする。
+    """
+    job_id = start_job(client, sample_mp4, gate)
+    job = client.app.state.store.get(job_id)
+    assert job is not None
+    workdir = job.workdir
+    assert workdir.is_dir()
+
+    r = client.delete(f"/api/jobs/{job_id}", headers=auth())
+    assert r.status_code == 200
+
+    # API からは即座に見えなくなる
+    assert client.get(f"/api/jobs/{job_id}", headers=auth()).status_code == 404
+    # しかしワーカーが動いている間はディレクトリを消さない
+    assert workdir.is_dir(), "実行中に作業ディレクトリが消されています"
+
+    gate["release"].set()
+    deadline = time.time() + 15
+    while time.time() < deadline and workdir.exists():
+        time.sleep(0.05)
+    assert not workdir.exists(), "実行後に作業ディレクトリが残っています"
+
+
+def test_delete_does_not_recreate_output_after_removal(
+    client: TestClient, sample_mp4: Path, gate: dict
+) -> None:
+    """削除後に出力ディレクトリが再作成されないこと。"""
+    job_id = start_job(client, sample_mp4, gate)
+    root = client.app.state.store.root
+    client.delete(f"/api/jobs/{job_id}", headers=auth())
+    gate["release"].set()
+
+    deadline = time.time() + 15
+    while time.time() < deadline:
+        job = client.app.state.store.get(job_id)
+        if job is None:
+            break
+        time.sleep(0.05)
+    time.sleep(0.3)
+    assert not (root / job_id).exists(), "削除後に出力先が再作成されています"
+
+
+def test_delete_queued_job_never_runs(
+    client: TestClient, sample_mp4: Path, gate: dict
+) -> None:
+    """待機中に削除されたジョブはワーカーに実行されない。"""
+    first = start_job(client, sample_mp4, gate)
+    with sample_mp4.open("rb") as fh:
+        r = client.post(
+            "/api/jobs",
+            files={"file": (sample_mp4.name, fh, "video/mp4")},
+            data={"formats": "srt"},
+            headers=auth(),
+        )
+    second = r.json()["id"]
+    second_dir = client.app.state.store.root / second
+
+    assert client.delete(f"/api/jobs/{second}", headers=auth()).status_code == 200
+    gate["release"].set()
+    wait_status(client, first)
+
+    time.sleep(0.3)
+    assert not second_dir.exists()
+
+
+def test_delete_failure_keeps_job_state(
+    client: TestClient, sample_mp4: Path, gate: dict, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ファイル削除に失敗しても, ジョブの状態を失わない。"""
+    job_id = start_job(client, sample_mp4, gate)
+    gate["release"].set()
+    wait_status(client, job_id)
+
+    import jimaku.jobs.store as store_mod
+
+    def boom(path):
+        raise OSError("使用中です")
+
+    monkeypatch.setattr(store_mod.shutil, "rmtree", boom)
+    client.delete(f"/api/jobs/{job_id}", headers=auth())
+
+    # 消せなかったのでジョブは残っている (状態を失わない)
+    assert client.app.state.store.get(job_id) is not None

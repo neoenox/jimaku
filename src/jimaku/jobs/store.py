@@ -79,11 +79,34 @@ class JobStore:
             except OSError:
                 logger.debug("残骸を削除できませんでした: %s", path)
 
-    def remove_dir(self, path: Path) -> None:
+    def remove_dir(self, path: Path) -> bool:
+        """作業ディレクトリを消す。消せたら True。"""
         try:
             shutil.rmtree(path)
+            return True
+        except FileNotFoundError:
+            return True
         except OSError:
             logger.warning("作業ディレクトリを削除できませんでした: %s", path)
+            return False
+
+    def purge(self, job: Job) -> bool:
+        """ファイルを消してから登録を外す。
+
+        先に登録を外すと, 削除に失敗したときジョブの状態を失ってしまう。
+        消せなかった場合は登録を残し, TTL の掃除で再試行させる。
+        """
+        if not self.remove_dir(job.workdir):
+            job.error = job.error or "作業ディレクトリを削除できませんでした"
+            job.message = "削除に失敗しました"
+            job.delete_requested = False
+            job.updated = time.time()
+            return False
+        with self._lock:
+            self._jobs.pop(job.id, None)
+            with contextlib.suppress(ValueError):
+                self._order.remove(job.id)
+        return True
 
     def prune(self) -> None:
         """完了済みジョブを件数と経過時間で間引く。実行中は絶対に消さない。"""
@@ -120,7 +143,10 @@ class JobStore:
         return job
 
     def get(self, job_id: str) -> Job | None:
-        return self._jobs.get(job_id)
+        job = self._jobs.get(job_id)
+        if job is None or job.delete_requested:
+            return None  # 削除要求済みは API から見せない
+        return job
 
     def drop(self, job_id: str, *, remove_files: bool = True) -> None:
         """ジョブを登録から外す。既定で作業ディレクトリも削除する。"""
@@ -134,7 +160,11 @@ class JobStore:
 
     def list(self) -> list[Job]:
         with self._lock:
-            return [self._jobs[i] for i in reversed(self._order) if i in self._jobs]
+            return [
+                self._jobs[i]
+                for i in reversed(self._order)
+                if i in self._jobs and not self._jobs[i].delete_requested
+            ]
 
     def submit(
         self, job: Job, opts: RunOptions, source: Path, mode: str = "full"
@@ -175,6 +205,26 @@ class JobStore:
                     return True
         job.message = "中断中…"
         return True
+
+    def request_delete(self, job_id: str) -> str:
+        """削除要求。実行中ならワーカーが止まってから消す。
+
+        Returns:
+            ``"deferred"`` (実行中で後片付けを待つ) / ``"now"`` (即削除した)
+        """
+        job = self._jobs.get(job_id)
+        if job is None or job.delete_requested:
+            raise KeyError(job_id)
+        if job.status == RUNNING:
+            # ワーカーが同じディレクトリへ書いている最中に消してはいけない
+            job.cancel.set()
+            job.delete_requested = True
+            job.message = "中断して削除します"
+            job.updated = time.time()
+            return "deferred"
+        self.cancel(job_id)  # 待機中ならキューから外す
+        self.purge(job)
+        return "now"
 
     def retry(self, job_id: str) -> Job:
         job = self.get(job_id)
@@ -255,6 +305,9 @@ class JobStore:
         else:
             job.updated = time.time()
         finally:
+            # 削除要求されていたら, ワーカーが止まってからファイルを消す
+            if job.delete_requested:
+                self.purge(job)
             self.prune()
 
 

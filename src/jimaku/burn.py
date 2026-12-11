@@ -30,6 +30,9 @@ class BurnOptions:
     copy_audio: bool = True
     faststart: bool = True
     style: SubtitleStyle | None = None
+    #: 焼き込みの制限時間 (秒)。None なら制限なし。
+    #: ハングした ffmpeg がワーカーを占有し続けるのを防ぐために使う。
+    timeout: float | None = None
 
 
 WINDOWS_FONT_DIR = Path("C:/Windows/Fonts")
@@ -60,25 +63,96 @@ def installed_fonts() -> dict[str, bool]:
     }
 
 
+#: fontconfig で日本語対応として拾えたファミリのうち, 優先して使う名前
+_FC_PREFERRED = (
+    "Noto Sans CJK JP",
+    "Noto Sans JP",
+    "Source Han Sans",
+    "IPAexGothic",
+    "IPAGothic",
+    "TakaoGothic",
+    "VL Gothic",
+)
+
+
+def fontconfig_families() -> set[str]:
+    """fontconfig が日本語対応と認識しているファミリ名 (Linux 等)。
+
+    ``fc-list`` が無い環境 (Windows / 素の Docker) では空集合。
+    """
+    exe = shutil.which("fc-list")
+    if not exe:
+        return set()
+    try:
+        res = subprocess.run(
+            [exe, ":lang=ja", "family"],
+            capture_output=True,
+            check=False,
+            text=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return set()
+    if res.returncode != 0:
+        return set()
+    families: set[str] = set()
+    for line in (res.stdout or "").splitlines():
+        for name in line.split(","):
+            cleaned = name.strip()
+            if cleaned:
+                families.add(cleaned)
+    return families
+
+
+def has_japanese_font() -> bool:
+    """描画に使える日本語フォントがあるか。"""
+    if any(installed_fonts().values()):
+        return True
+    return bool(fontconfig_families())
+
+
+def _preferred_family(families: set[str]) -> str | None:
+    for family, _ in _FONT_CANDIDATES:
+        if family in families:
+            return family
+    for needle in _FC_PREFERRED:
+        for family in sorted(families):
+            if needle.lower() in family.lower():
+                return family
+    return min(families) if families else None
+
+
 def resolve_font(requested: str) -> str:
     """要求されたフォントが無ければ, 入っている日本語フォントへ差し替える。
 
-    Windows 以外 (Docker 等) では ``C:/Windows/Fonts`` が無いので,
-    libass/fontconfig に任せて要求名をそのまま返す。
+    Windows は ``C:/Windows/Fonts`` を直接見る。それ以外は fontconfig
+    (``fc-list``) に問い合わせ, 何も分からなければ libass に任せる。
     """
     found = installed_fonts()
-    if not found:
+    if found:
+        if found.get(requested):
+            return requested
+        for family, ok in found.items():
+            if ok:
+                logger.warning(
+                    "フォント %r が見つからないため %r で描画します", requested, family
+                )
+                return family
+        logger.warning("日本語フォントが見つかりません。libass の既定フォントを使います")
+        return GENERIC_FALLBACK
+
+    families = fontconfig_families()
+    if not families:
+        return requested  # 判定できないので libass に任せる
+    if requested in families:
         return requested
-    if found.get(requested):
-        return requested
-    for family, ok in found.items():
-        if ok:
-            logger.warning(
-                "フォント %r が見つからないため %r で描画します", requested, family
-            )
-            return family
-    logger.warning("日本語フォントが見つかりません。libass の既定フォントを使います")
-    return GENERIC_FALLBACK
+    pick = _preferred_family(families)
+    if pick:
+        logger.warning(
+            "フォント %r が見つからないため %r で描画します", requested, pick
+        )
+        return pick
+    return requested
 
 
 def _run(cmd: list[str], *, cwd: Path | None = None) -> subprocess.CompletedProcess[bytes]:
@@ -152,13 +226,22 @@ def burn_in(
             return c
 
         def run(copy_audio: bool, use_fontsdir: bool = True) -> subprocess.CompletedProcess[str]:
-            return subprocess.run(
-                build_cmd(copy_audio, use_fontsdir),
-                cwd=str(tmpdir),
-                capture_output=True,
-                check=False,
-                text=True,
-            )
+            try:
+                return subprocess.run(
+                    build_cmd(copy_audio, use_fontsdir),
+                    cwd=str(tmpdir),
+                    capture_output=True,
+                    check=False,
+                    text=True,
+                    timeout=opts.timeout,
+                )
+            except subprocess.TimeoutExpired as exc:
+                # 打ち切り時も中途半端な出力を残さない
+                with contextlib.suppress(OSError):
+                    out.unlink(missing_ok=True)
+                raise RuntimeError(
+                    f"字幕の焼き込みがタイムアウトしました ({opts.timeout} 秒)"
+                ) from exc
 
         proc = run(opts.copy_audio)
         if proc.returncode != 0 and opts.copy_audio:
@@ -190,6 +273,7 @@ def embed_softsub(
     height: int = 1080,
     style: SubtitleStyle | None = None,
     language: str = "jpn",
+    timeout: float | None = None,
 ) -> Path:
     """字幕をトラックとして埋め込む (再エンコードなし)。"""
     ffmpeg = _which("ffmpeg")
@@ -228,11 +312,23 @@ def embed_softsub(
             "title=日本語",
             str(out.resolve()),
         ]
-        proc = subprocess.run(
-            cmd, cwd=str(tmpdir), capture_output=True, check=False, text=True
-        )
+        try:
+            proc = subprocess.run(
+                cmd,
+                cwd=str(tmpdir),
+                capture_output=True,
+                check=False,
+                text=True,
+                timeout=timeout,
+            )
+        except subprocess.TimeoutExpired as exc:
+            with contextlib.suppress(OSError):
+                out.unlink(missing_ok=True)
+            raise RuntimeError(f"字幕トラックの埋め込みがタイムアウトしました ({timeout} 秒)") from exc
         if proc.returncode != 0:
             tail = (proc.stderr or "").strip().splitlines()[-12:]
+            with contextlib.suppress(OSError):
+                out.unlink(missing_ok=True)
             raise RuntimeError("字幕トラックの埋め込みに失敗しました:\n" + "\n".join(tail))
         return out
     finally:

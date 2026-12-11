@@ -6,8 +6,8 @@ PyAV を介さず ffmpeg のパイプでデコードするので,
 
 from __future__ import annotations
 
-import contextlib
 import json
+import math
 import shutil
 import subprocess
 import tempfile
@@ -84,11 +84,10 @@ class MediaInfo:
         return self.width if self.rotation in (90, 270) else self.height
 
 
-def probe(path: Path) -> MediaInfo:
-    """ffprobe で動画・音声の情報を取得する。"""
-    ffprobe = _which("ffprobe")
+def _ffprobe_json(path: Path) -> dict:
+    """ffprobe の出力を JSON として取得する。"""
     cmd = [
-        ffprobe,
+        _which("ffprobe"),
         "-v",
         "error",
         "-print_format",
@@ -99,55 +98,73 @@ def probe(path: Path) -> MediaInfo:
     ]
     res = subprocess.run(cmd, capture_output=True, check=False)
     if res.returncode != 0:
-        raise RuntimeError(
-            f"メディアを読み込めませんでした: {path}\n{res.stderr.decode('utf-8', 'replace')[:500]}"
-        )
+        detail = res.stderr.decode("utf-8", "replace")[:500]
+        raise RuntimeError(f"メディアを読み込めませんでした: {path}\n{detail}")
     raw = res.stdout.decode("utf-8", "replace").strip() or "{}"
     try:
-        data = json.loads(raw)
+        return json.loads(raw)
     except json.JSONDecodeError as exc:
-        raise RuntimeError(
-            f"ffprobe の出力を解釈できませんでした: {path}"
-        ) from exc
+        raise RuntimeError(f"ffprobe の出力を解釈できませんでした: {path}") from exc
 
-    info = MediaInfo(path=path, duration=0.0)
-    fmt = data.get("format") or {}
+
+def _to_float(value: object) -> float:
+    """数値として読めなければ 0.0 (壊れたメタデータで落とさない)。
+
+    ``inf`` / ``nan`` も 0.0 に寄せる。後段の ``int()`` が
+    OverflowError / ValueError を出さないようにするため。
+    """
     try:
-        info.duration = float(fmt.get("duration") or 0.0)
+        number = float(value or 0)  # type: ignore[arg-type]
     except (TypeError, ValueError):
-        info.duration = 0.0
+        return 0.0
+    return number if math.isfinite(number) else 0.0
 
-    for st in data.get("streams") or []:
-        codec_type = st.get("codec_type")
-        if codec_type == "video" and not info.has_video:
-            info.has_video = True
-            info.width = int(st.get("width") or 0)
-            info.height = int(st.get("height") or 0)
-            rate = st.get("avg_frame_rate") or st.get("r_frame_rate") or "0/1"
-            try:
-                num, _, den = str(rate).partition("/")
-                info.fps = float(num) / float(den or 1) if float(den or 1) else 0.0
-            except (TypeError, ValueError, ZeroDivisionError):
-                info.fps = 0.0
-            for sd in st.get("side_data_list") or []:
-                if "rotation" in sd:
-                    try:
-                        info.rotation = int(float(sd["rotation"])) % 360
-                    except (TypeError, ValueError):
-                        info.rotation = 0
-            if not info.rotation:
-                try:
-                    info.rotation = int(float(st.get("tags", {}).get("rotate", 0))) % 360
-                except (TypeError, ValueError):
-                    info.rotation = 0
-        elif codec_type == "audio":
-            info.has_audio = True
-            if not info.duration:
-                with contextlib.suppress(TypeError, ValueError):
-                    info.duration = float(st.get("duration") or 0.0)
 
+def _parse_fps(rate: object) -> float:
+    """``30000/1001`` 形式のフレームレートを数値にする。"""
+    num, _, den = str(rate or "0/1").partition("/")
+    denominator = _to_float(den or 1)
+    if not denominator:
+        return 0.0
+    return _to_float(num) / denominator
+
+
+def _parse_rotation(stream: dict) -> int:
+    """side_data か ``tags.rotate`` から回転角 (0〜359) を得る。"""
+    for side in stream.get("side_data_list") or []:
+        if "rotation" in side:
+            return int(_to_float(side["rotation"])) % 360
+    return int(_to_float((stream.get("tags") or {}).get("rotate"))) % 360
+
+
+def _apply_video(info: MediaInfo, stream: dict) -> None:
+    info.has_video = True
+    info.width = int(_to_float(stream.get("width")))
+    info.height = int(_to_float(stream.get("height")))
+    info.fps = _parse_fps(stream.get("avg_frame_rate") or stream.get("r_frame_rate"))
+    info.rotation = _parse_rotation(stream)
+
+
+def _apply_audio(info: MediaInfo, stream: dict) -> None:
+    info.has_audio = True
+    # コンテナに duration が無い場合だけ, 音声ストリームの値で補う
     if not info.duration:
-        info.duration = 0.0
+        info.duration = _to_float(stream.get("duration"))
+
+
+def probe(path: Path) -> MediaInfo:
+    """ffprobe で動画・音声の情報を取得する。"""
+    data = _ffprobe_json(path)
+    info = MediaInfo(
+        path=path,
+        duration=_to_float((data.get("format") or {}).get("duration")),
+    )
+    for stream in data.get("streams") or []:
+        codec = stream.get("codec_type")
+        if codec == "video" and not info.has_video:
+            _apply_video(info, stream)
+        elif codec == "audio":
+            _apply_audio(info, stream)
     return info
 
 

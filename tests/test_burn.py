@@ -124,3 +124,49 @@ def test_embed_softsub_adds_track(tmp_path: Path, sample_mp4: Path) -> None:
 
 def test_windows_font_dir_is_a_path() -> None:
     assert isinstance(WINDOWS_FONT_DIR, Path)
+
+
+# --- fontconfig (Linux) の解決 -------------------------------------------
+
+
+def test_fontconfig_families_without_fc_list(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import jimaku.burn as burn_mod
+
+    monkeypatch.setattr(burn_mod.shutil, "which", lambda name: None)
+    assert burn_mod.fontconfig_families() == set()
+
+
+def test_resolve_font_uses_fontconfig(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import jimaku.burn as burn_mod
+
+    monkeypatch.setattr(burn_mod, "WINDOWS_FONT_DIR", tmp_path / "none")
+    monkeypatch.setattr(
+        burn_mod, "fontconfig_families", lambda: {"DejaVu Sans", "Noto Sans CJK JP"}
+    )
+    assert burn_mod.resolve_font("Yu Gothic UI") == "Noto Sans CJK JP"
+
+
+def test_resolve_font_keeps_available_fontconfig_family(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import jimaku.burn as burn_mod
+
+    monkeypatch.setattr(burn_mod, "WINDOWS_FONT_DIR", tmp_path / "none")
+    monkeypatch.setattr(
+        burn_mod, "fontconfig_families", lambda: {"BIZ UDPGothic", "Noto Sans CJK JP"}
+    )
+    assert burn_mod.resolve_font("BIZ UDPGothic") == "BIZ UDPGothic"
+
+
+def test_has_japanese_font_is_false_with_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import jimaku.burn as burn_mod
+
+    monkeypatch.setattr(burn_mod, "WINDOWS_FONT_DIR", tmp_path / "none")
+    monkeypatch.setattr(burn_mod, "fontconfig_families", lambda: set())
+    assert burn_mod.has_japanese_font() is False

@@ -13,7 +13,6 @@
 
 from __future__ import annotations
 
-import platform
 import re
 import subprocess
 from pathlib import Path
@@ -21,7 +20,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from jimaku.burn import burn_in
+from jimaku.burn import burn_in, has_japanese_font
 from jimaku.cue import Cue
 from jimaku.subtitle import (
     REFERENCE_HEIGHT,
@@ -142,11 +141,12 @@ def test_style_dict_roundtrip() -> None:
 # --- 2. 焼き込み結果 ------------------------------------------------------
 
 
-# 画素検証は libass のフォント解決に依存する。Windows 以外では
-# 日本語フォントの有無で結果が変わるためスキップする (数値一致の検証は全環境で行う)。
+# 画素検証は「日本語フォントが描画できること」に依存する。Windows の
+# システムフォントも Linux の fontconfig (fonts-noto-cjk 等) も, どちらかが
+# あれば実行する (数値一致の検証はフォント無しでも全環境で行う)。
 requires_render = pytest.mark.skipif(
-    platform.system() != "Windows",
-    reason="描画の画素検証はフォント解決が環境依存のため Windows のみ",
+    not has_japanese_font(),
+    reason="日本語フォントが見つからない環境では描画結果を検証できない",
 )
 
 BLACK_MP4_W, BLACK_MP4_H = 640, 360

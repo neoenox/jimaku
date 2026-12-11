@@ -8,9 +8,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from ..config import Settings
 from ..jobs import JobStore
 from ..services import JobService, MediaService, StyleService, SubtitleService
-from ..webapp.settings import Settings
 
 
 @dataclass(frozen=True)

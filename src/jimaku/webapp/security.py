@@ -13,7 +13,7 @@ from collections.abc import Awaitable, Callable
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
-from .settings import Settings
+from ..config import Settings
 
 Handler = Callable[[Request], Awaitable[Response]]
 
@@ -75,7 +75,9 @@ def build_guard(settings: Settings) -> Callable[[Request, Handler], Awaitable[Re
         if token and request.url.path.startswith("/api/") and not token_ok(request, token):
             return JSONResponse({"detail": "認証が必要です"}, status_code=401)
         raw_len = request.headers.get("content-length")
-        if raw_len and raw_len.isdigit() and int(raw_len) > limit:
+        # isdigit() は "²" など int() が解釈できない文字も True になるため,
+        # ASCII 数字に限定してから変換する
+        if raw_len and raw_len.isascii() and raw_len.isdigit() and int(raw_len) > limit:
             return JSONResponse({"detail": "ファイルが大きすぎます"}, status_code=413)
         return await call_next(request)
 

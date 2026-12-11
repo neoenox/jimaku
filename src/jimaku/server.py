@@ -24,14 +24,15 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
 from . import __version__
+from . import config as settings_mod
 from .asr import DEFAULT_MODEL
+from .config import Settings
+from .errors import AppError
 from .jobs import Job, JobStore, QueueFull
 from .routes import Context, build_routers
 from .services import JobService, MediaService, StyleService, SubtitleService
-from .webapp import settings as settings_mod
-from .webapp.errors import AppError
+from .webapp.http_errors import status_for
 from .webapp.security import build_guard
-from .webapp.settings import Settings
 
 logger = logging.getLogger(__name__)
 
@@ -107,7 +108,7 @@ def create_app(
     @app.exception_handler(AppError)
     async def on_app_error(_: Request, exc: AppError) -> JSONResponse:
         """ドメインのエラーを HTTP に変換する (形状は従来どおり)。"""
-        return JSONResponse({"detail": exc.message}, status_code=exc.status)
+        return JSONResponse({"detail": exc.message}, status_code=status_for(exc))
 
     guard = build_guard(settings)
 

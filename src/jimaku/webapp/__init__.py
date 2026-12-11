@@ -1,31 +1,10 @@
-"""Web アプリ共通の土台 (設定・認証・例外)。
+"""HTTP 層の土台 (認証・Host 検証・エラーの HTTP 写像)。
 
-ルートやサービスが FastAPI に依存しすぎないよう, ドメインのエラーは
-``AppError`` として表現し, HTTP への変換は 1 か所 (server.py) で行う。
+設定とドメインのエラーは HTTP 非依存の :mod:`jimaku.config` /
+:mod:`jimaku.errors` に置き, ここには **HTTP にしか存在しない都合**だけを
+置く。これでサービス層が Web 層へ依存しない。
 """
 
 from __future__ import annotations
 
-from .settings import (
-    ALLOWED_SUFFIXES,
-    DEFAULT_KEEP_JOBS,
-    DEFAULT_MAX_QUEUE,
-    DEFAULT_MAX_UPLOAD_BYTES,
-    DEFAULT_TTL_HOURS,
-    LOOPBACK_HOSTS,
-    MIN_FREE_BYTES,
-    SUBTITLE_FORMATS,
-    Settings,
-)
-
-__all__ = [
-    "ALLOWED_SUFFIXES",
-    "DEFAULT_KEEP_JOBS",
-    "DEFAULT_MAX_QUEUE",
-    "DEFAULT_MAX_UPLOAD_BYTES",
-    "DEFAULT_TTL_HOURS",
-    "LOOPBACK_HOSTS",
-    "MIN_FREE_BYTES",
-    "SUBTITLE_FORMATS",
-    "Settings",
-]
+__all__ = ["http_errors", "security"]

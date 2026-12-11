@@ -10,6 +10,7 @@ from .model import (
     QUEUED,
     RUNNING,
     Job,
+    JobActive,
     QueueFull,
 )
 from .runner import JobRunner, cues_from_job
@@ -23,6 +24,7 @@ __all__ = [
     "QUEUED",
     "RUNNING",
     "Job",
+    "JobActive",
     "JobRunner",
     "JobStore",
     "QueueFull",

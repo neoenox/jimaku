@@ -25,6 +25,10 @@ class QueueFull(RuntimeError):
     """待機ジョブが上限に達している。"""
 
 
+class JobActive(RuntimeError):
+    """そのジョブは既に実行中または待機中。"""
+
+
 @dataclass
 class Job:
     id: str

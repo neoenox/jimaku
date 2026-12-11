@@ -1,4 +1,4 @@
-"""Web UI の設定値と上限。
+"""アプリ全体の設定値と上限 (HTTP 非依存)。
 
 既定値はここに集約し, CLI / サーバ / テストから同じものを見る。
 """
@@ -8,8 +8,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
-from ..asr import DEFAULT_MODEL
-from ..audio import AUDIO_SUFFIXES, VIDEO_SUFFIXES
+from .asr import DEFAULT_MODEL
+from .audio import AUDIO_SUFFIXES, VIDEO_SUFFIXES
 
 ALLOWED_SUFFIXES = VIDEO_SUFFIXES | AUDIO_SUFFIXES
 SUBTITLE_FORMATS = ("srt", "vtt", "txt", "ass")
@@ -23,7 +23,7 @@ DEFAULT_KEEP_JOBS = 20
 DEFAULT_TTL_HOURS = 24.0
 MIN_FREE_BYTES = 1 * 1024**3
 
-WEB_DIR = Path(__file__).resolve().parent.parent / "web"
+WEB_DIR = Path(__file__).resolve().parent / "web"
 
 
 @dataclass(frozen=True)

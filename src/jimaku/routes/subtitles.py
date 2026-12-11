@@ -7,7 +7,7 @@ from typing import Any
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
-from ..webapp.errors import BadRequest
+from ..errors import BadRequest
 from .context import Context
 
 

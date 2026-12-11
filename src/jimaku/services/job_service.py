@@ -11,12 +11,12 @@ from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from pathlib import Path
 
+from ..config import SUBTITLE_FORMATS, Settings
 from ..cue import CueOptions
-from ..jobs import DONE, RUNNING, Job, JobStore, QueueFull
+from ..errors import Conflict, NotFound, QueueFullError
+from ..jobs import DONE, RUNNING, Job, JobActive, JobStore, QueueFull
 from ..pipeline import RunOptions
 from ..subtitle import style_from_preset
-from ..webapp.errors import Conflict, NotFound, QueueFullError
-from ..webapp.settings import SUBTITLE_FORMATS, Settings
 from .media_service import MediaService
 from .style_service import StyleService
 from .subtitle_service import SubtitleService
@@ -140,7 +140,7 @@ class JobService:
             return self.store.retry(job_id)
         except KeyError as exc:
             raise NotFound("ジョブが見つかりません") from exc
-        except (RuntimeError, QueueFull) as exc:
+        except (JobActive, QueueFull, RuntimeError) as exc:
             raise Conflict(str(exc)) from exc
 
     def delete(self, job_id: str) -> str:
@@ -184,6 +184,8 @@ class JobService:
             raise Conflict("処理中です")
         try:
             self.store.submit(job, job.options, job.source, mode="burn")
+        except JobActive as exc:
+            raise Conflict(str(exc)) from exc
         except QueueFull as exc:
             raise QueueFullError(str(exc)) from exc
         return job

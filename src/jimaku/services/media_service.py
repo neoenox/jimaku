@@ -10,9 +10,8 @@ import shutil
 from collections.abc import AsyncIterator
 from pathlib import Path
 
-from ..jobs import Job
-from ..subtitle import MEDIA_TYPES
-from ..webapp.errors import (
+from ..config import ALLOWED_SUFFIXES, MIN_FREE_BYTES, Settings
+from ..errors import (
     BadRequest,
     Forbidden,
     InsufficientStorage,
@@ -20,7 +19,8 @@ from ..webapp.errors import (
     TooLarge,
     UnsupportedMedia,
 )
-from ..webapp.settings import ALLOWED_SUFFIXES, MIN_FREE_BYTES, Settings
+from ..jobs import Job
+from ..subtitle import MEDIA_TYPES
 
 DEFAULT_FALLBACK_NAME = "input.mp4"
 

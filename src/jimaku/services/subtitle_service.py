@@ -8,11 +8,11 @@ from __future__ import annotations
 
 from typing import Any
 
+from ..config import SUBTITLE_FORMATS, Settings
 from ..cue import Cue
+from ..errors import BadRequest
 from ..jobs import Job
 from ..subtitle import SubtitleStyle, write_subtitle
-from ..webapp.errors import BadRequest
-from ..webapp.settings import SUBTITLE_FORMATS, Settings
 
 MAX_LINES_PER_CUE = 3
 MAX_LINE_CHARS = 200

@@ -10,8 +10,8 @@ import json
 from dataclasses import replace
 from typing import Any
 
+from ..errors import BadRequest
 from ..subtitle import REFERENCE_HEIGHT, SubtitleStyle, style_from_preset
-from ..webapp.errors import BadRequest
 
 _TRUE = {"true", "1", "yes", "on"}
 _FALSE = {"false", "0", "no", "off"}

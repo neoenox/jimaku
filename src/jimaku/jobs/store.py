@@ -25,6 +25,7 @@ from .model import (
     QUEUED,
     RUNNING,
     Job,
+    JobActive,
     QueueFull,
 )
 from .runner import JobRunner
@@ -139,6 +140,9 @@ class JobStore:
         self, job: Job, opts: RunOptions, source: Path, mode: str = "full"
     ) -> None:
         with self._lock:
+            # 同じジョブを二重に走らせない (状態確認と投入を同じロック内で行う)
+            if job.status == RUNNING or any(item[0] == job.id for item in self._queue):
+                raise JobActive("このジョブは既に実行中または待機中です")
             if len(self._queue) >= self.max_queue:
                 raise QueueFull(
                     f"待機中のジョブが上限 ({self.max_queue}) に達しています。"
@@ -254,4 +258,4 @@ class JobStore:
             self.prune()
 
 
-__all__ = ["DONE", "JobStore", "QueueFull"]
+__all__ = ["DONE", "JobActive", "JobStore", "QueueFull"]

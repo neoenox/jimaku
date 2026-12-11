@@ -337,3 +337,158 @@ def test_static_assets_are_reachable_without_token(client: TestClient) -> None:
 def test_api_still_requires_token(client: TestClient) -> None:
     assert client.get("/api/jobs").status_code == 401
     assert client.get("/api/jobs", headers=auth()).status_code == 200
+
+
+# --- スタイル ------------------------------------------------------------
+
+
+def test_upload_accepts_style_json(client: TestClient, sample_mp4: Path) -> None:
+    import json as _json
+
+    style_json = _json.dumps(
+        {
+            "fontSizePx": 72,
+            "primary": "#ff0000",
+            "outlinePx": 4,
+            "position": "top",
+            "bold": True,
+        }
+    )
+    r = upload(client, sample_mp4, style_json=style_json)
+    assert r.status_code == 202, r.text
+    job = wait_done(client, r.json()["id"])
+
+    style = job["style"]
+    assert style["fontSizePx"] == 72
+    assert style["primary"].lower().startswith("#ff0000")
+    assert style["position"] == "top"
+    assert style["bold"] is True
+
+    lay = job["layout"]
+    # 360p の動画なので, 1080p 換算 72px → 実寸 24px
+    assert lay["fontSize"] == round(360 * 72 / 1080)
+    assert lay["alignment"] == 8  # top
+
+
+def test_upload_rejects_broken_style_json(client: TestClient, sample_mp4: Path) -> None:
+    r = upload(client, sample_mp4, style_json="{not json")
+    assert r.status_code == 400
+
+
+def test_upload_rejects_bad_color(client: TestClient, sample_mp4: Path) -> None:
+    r = upload(client, sample_mp4, style_json='{"primary": "red"}')
+    assert r.status_code == 400
+
+
+def test_patch_style_returns_new_layout(client: TestClient, sample_mp4: Path) -> None:
+    job_id = upload(client, sample_mp4).json()["id"]
+    wait_done(client, job_id)
+
+    r = client.patch(
+        f"/api/jobs/{job_id}/style",
+        json={"position": "top", "outlinePx": 6, "fontSizePx": 40, "primary": "#00ff00"},
+        headers=auth(),
+    )
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["style"]["position"] == "top"
+    assert body["layout"]["alignment"] == 8
+    assert body["layout"]["outline"] == pytest.approx(6 * 360 / 1080, abs=0.01)
+    assert body["style"]["primary"].lower().startswith("#00ff00")
+
+
+def test_patch_style_unknown_job(client: TestClient) -> None:
+    r = client.patch("/api/jobs/nope/style", json={"position": "top"}, headers=auth())
+    assert r.status_code == 404
+
+
+def test_patch_style_rejects_invalid_color(client: TestClient, sample_mp4: Path) -> None:
+    job_id = upload(client, sample_mp4).json()["id"]
+    wait_done(client, job_id)
+    r = client.patch(
+        f"/api/jobs/{job_id}/style", json={"primary": "not-a-color"}, headers=auth()
+    )
+    assert r.status_code == 400
+
+
+def test_reburn_uses_current_style(
+    client: TestClient, sample_mp4: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """焼き直しは, 現在のスタイルと編集後の字幕を使う。"""
+    job_id = upload(client, sample_mp4).json()["id"]
+    wait_done(client, job_id)
+
+    client.patch(
+        f"/api/jobs/{job_id}/style", json={"position": "top"}, headers=auth()
+    )
+    client.patch(
+        f"/api/jobs/{job_id}/cues",
+        json={"cues": [{"start": 0.0, "end": 1.0, "lines": ["焼き直し"]}]},
+        headers=auth(),
+    )
+
+    seen: dict = {}
+
+    def fake_reburn(source, cues, *, out, width, height, style=None, **kw):
+        seen.update(
+            {
+                "cues": [(c.start, c.end, c.lines) for c in cues],
+                "style": style,
+                "width": width,
+                "height": height,
+            }
+        )
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(b"fake")
+        return out
+
+    monkeypatch.setattr(server_mod, "reburn_video", fake_reburn)
+
+    r = client.post(f"/api/jobs/{job_id}/reburn", headers=auth())
+    assert r.status_code == 202, r.text
+    job = wait_done(client, job_id)
+
+    assert job["mode"] == "burn"
+    assert seen["cues"] == [(0.0, 1.0, ["焼き直し"])]
+    assert seen["style"].position == "top"
+    assert seen["width"] == 640 and seen["height"] == 360
+    assert job["stats"]["hardsub_stale"] is False
+    assert "hardsub" in job["files"]
+
+
+def test_reburn_requires_previous_run(client: TestClient) -> None:
+    assert client.post("/api/jobs/nope/reburn", headers=auth()).status_code == 404
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"fontSizePx": "abc"},
+        {"marginPx": ["1"]},
+        {"bold": "maybe"},
+        {"borderStyle": "box"},
+    ],
+)
+def test_patch_style_rejects_non_numeric(
+    client: TestClient, sample_mp4: Path, payload: dict
+) -> None:
+    """数値でない値が来ても 500 にならず 400 になること。"""
+    job_id = upload(client, sample_mp4).json()["id"]
+    wait_done(client, job_id)
+    r = client.patch(f"/api/jobs/{job_id}/style", json=payload, headers=auth())
+    assert r.status_code == 400, r.text
+
+
+def test_patch_style_null_means_unchanged(client: TestClient, sample_mp4: Path) -> None:
+    """null は「変更しない」として扱う (部分更新のため)。"""
+    job_id = upload(client, sample_mp4).json()["id"]
+    before = wait_done(client, job_id)["style"]
+    r = client.patch(
+        f"/api/jobs/{job_id}/style",
+        json={"outlinePx": None, "fontSizePx": 64},
+        headers=auth(),
+    )
+    assert r.status_code == 200, r.text
+    after = r.json()["style"]
+    assert after["outlinePx"] == before["outlinePx"]
+    assert after["fontSizePx"] == 64

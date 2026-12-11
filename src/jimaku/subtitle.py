@@ -1,8 +1,18 @@
-"""字幕ファイルの書き出し (SRT / WebVTT / ASS / プレーンテキスト)。"""
+"""字幕ファイルの書き出し (SRT / WebVTT / ASS / プレーンテキスト)。
+
+スタイルの扱いについて
+----------------------
+**プレビューと焼き込み結果を一致させるため、数値の出所を1か所に集約する。**
+``SubtitleStyle.layout()`` が返す ``StyleLayout`` を ASS 生成と Web UI の
+両方が使い、UI 側は ``ステージ高さ / 動画高さ`` の比率だけを掛ける。
+
+- 色は ``#RRGGBB`` / ``#RRGGBBAA`` で保持し, ASS の ``&HAABBGGRR`` へ変換する
+- ``outline`` / ``shadow`` は **1080p 基準の px** として持ち, 動画の高さに比例させる
+"""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from .cue import Cue
@@ -52,9 +62,7 @@ def to_srt(cues: list[Cue]) -> str:
     blocks: list[str] = []
     for i, cue in enumerate(cues, 1):
         body = "\n".join(cue.lines)
-        blocks.append(
-            f"{i}\n{srt_time(cue.start)} --> {srt_time(cue.end)}\n{body}\n"
-        )
+        blocks.append(f"{i}\n{srt_time(cue.start)} --> {srt_time(cue.end)}\n{body}\n")
     return "\n".join(blocks)
 
 
@@ -77,7 +85,89 @@ def to_txt(cues: list[Cue], *, timestamps: bool = True) -> str:
     return "\n".join(lines) + ("\n" if lines else "")
 
 
-# --- ASS ------------------------------------------------------------------
+# --- 色 -------------------------------------------------------------------
+
+#: 垂直位置 → ASS の Alignment
+POSITION_ALIGNMENT = {"bottom": 2, "middle": 5, "top": 8}
+ALIGNMENT_POSITION = {v: k for k, v in POSITION_ALIGNMENT.items()}
+
+#: outline / shadow の基準動画高さ (この高さの px として指定する)
+REFERENCE_HEIGHT = 1080
+
+
+def parse_color(value: str) -> tuple[int, int, int, int]:
+    """``#RGB`` / ``#RRGGBB`` / ``#RRGGBBAA`` を (r, g, b, a) に変換する。
+
+    ``a`` は 0=透明, 255=不透明。
+    """
+    if not value:
+        return (255, 255, 255, 255)
+    v = value.strip().lstrip("#")
+    if len(v) == 3:
+        v = "".join(c * 2 for c in v)
+    if len(v) == 6:
+        v += "ff"
+    if len(v) != 8:
+        raise ValueError(f"色の指定が不正です: {value!r}")
+    try:
+        r, g, b, a = (int(v[i : i + 2], 16) for i in (0, 2, 4, 6))
+    except ValueError as exc:
+        raise ValueError(f"色の指定が不正です: {value!r}") from exc
+    return (r, g, b, a)
+
+
+def to_ass_color(value: str) -> str:
+    """``#RRGGBB[AA]`` → ASS の ``&HAABBGGRR``。"""
+    r, g, b, a = parse_color(value)
+    return f"&H{255 - a:02X}{b:02X}{g:02X}{r:02X}"
+
+
+def normalize_color(value: str) -> str:
+    """``#RRGGBBAA`` 形式に正規化する (UI とのやり取り用)。"""
+    r, g, b, a = parse_color(value)
+    return f"#{r:02x}{g:02x}{b:02x}{a:02x}"
+
+
+# --- スタイル -------------------------------------------------------------
+
+
+@dataclass
+class StyleLayout:
+    """動画サイズが決まったときの実際の描画値。
+
+    ASS の各フィールドと, Web プレビューの CSS px がここから導かれる。
+    """
+
+    font: str
+    font_size: int
+    bold: bool
+    primary: str
+    outline_color: str
+    back_color: str
+    outline: float
+    shadow: float
+    alignment: int
+    position: str
+    margin_v: int
+    margin_lr: int
+    border_style: int
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "font": self.font,
+            "fontSize": self.font_size,
+            "bold": self.bold,
+            "primary": self.primary,
+            "outlineColor": self.outline_color,
+            "backColor": self.back_color,
+            "outline": self.outline,
+            "shadow": self.shadow,
+            "alignment": self.alignment,
+            "position": self.position,
+            "marginV": self.margin_v,
+            "marginLR": self.margin_lr,
+            "borderStyle": self.border_style,
+        }
 
 
 @dataclass
@@ -87,42 +177,106 @@ class SubtitleStyle:
     font: str = "Yu Gothic UI"
     size_ratio: float = 0.052
     bold: bool = False
-    primary: str = "&H00FFFFFF"  # 白
-    outline_color: str = "&H00000000"  # 黒
-    back_color: str = "&H80000000"
+    primary: str = "#ffffff"
+    outline_color: str = "#000000"
+    back_color: str = "#00000099"
     outline: float = 2.6
     shadow: float = 0.8
-    alignment: int = 2  # 下中央
+    position: str = "bottom"
     margin_v_ratio: float = 0.045
     margin_lr_ratio: float = 0.04
     border_style: int = 1  # 1=縁取り+影, 3=不透明BOX
     encoding: int = 1  # 1=既定 (日本語)
 
+    # -- 派生値 --------------------------------------------------------
+
+    @property
+    def alignment(self) -> int:
+        return POSITION_ALIGNMENT.get(self.position, 2)
+
     def font_size(self, height: int) -> int:
         return max(12, round(height * self.size_ratio))
+
+    def layout(self, width: int, height: int) -> StyleLayout:
+        """動画サイズに対する実際の描画値を返す (ASS とプレビューの共通元)。"""
+        scale = height / REFERENCE_HEIGHT
+        return StyleLayout(
+            font=self.font,
+            font_size=self.font_size(height),
+            bold=self.bold,
+            primary=normalize_color(self.primary),
+            outline_color=normalize_color(self.outline_color),
+            back_color=normalize_color(self.back_color),
+            outline=round(self.outline * scale, 3),
+            shadow=round(self.shadow * scale, 3),
+            alignment=self.alignment,
+            position=self.position,
+            margin_v=round(height * self.margin_v_ratio),
+            margin_lr=round(width * self.margin_lr_ratio),
+            border_style=self.border_style,
+        )
+
+    def normalized(self) -> SubtitleStyle:
+        """UI から来た値を安全な範囲に丸める。"""
+        pos = self.position if self.position in POSITION_ALIGNMENT else "bottom"
+        return replace(
+            self,
+            size_ratio=min(0.15, max(0.015, float(self.size_ratio))),
+            outline=min(20.0, max(0.0, float(self.outline))),
+            shadow=min(20.0, max(0.0, float(self.shadow))),
+            margin_v_ratio=min(0.4, max(0.0, float(self.margin_v_ratio))),
+            margin_lr_ratio=min(0.3, max(0.0, float(self.margin_lr_ratio))),
+            primary=normalize_color(self.primary),
+            outline_color=normalize_color(self.outline_color),
+            back_color=normalize_color(self.back_color),
+            position=pos,
+            border_style=3 if int(self.border_style) == 3 else 1,
+        )
+
+    def to_dict(self) -> dict[str, object]:
+        """UI とやり取りする表現。
+
+        サイズ系は **1080p 換算の px** で返す。UI のスライダーもこの単位なので,
+        「画面の何 %」より直感的で, ASS の数値とも直接見比べられる。
+        """
+        return {
+            "font": self.font,
+            "fontSizePx": round(self.size_ratio * REFERENCE_HEIGHT),
+            "bold": self.bold,
+            "primary": normalize_color(self.primary),
+            "outlineColor": normalize_color(self.outline_color),
+            "backColor": normalize_color(self.back_color),
+            "outlinePx": self.outline,
+            "shadowPx": self.shadow,
+            "position": self.position,
+            "marginPx": round(self.margin_v_ratio * REFERENCE_HEIGHT),
+            "borderStyle": self.border_style,
+        }
 
 
 STYLE_PRESETS: dict[str, SubtitleStyle] = {
     "standard": SubtitleStyle(),
     "bold": SubtitleStyle(
-        font="Yu Gothic UI", bold=True, size_ratio=0.056, outline=3.2
+        bold=True, size_ratio=0.056, outline=3.2, margin_v_ratio=0.05
     ),
     "cinema": SubtitleStyle(
-        font="Yu Gothic UI",
-        size_ratio=0.048,
-        outline=1.8,
-        shadow=1.6,
-        margin_v_ratio=0.07,
+        size_ratio=0.048, outline=1.8, shadow=1.6, margin_v_ratio=0.07
     ),
     "box": SubtitleStyle(
-        font="Yu Gothic UI",
         size_ratio=0.05,
         border_style=3,
-        back_color="&H99000000",
+        back_color="#000000b3",
         outline=0.0,
         shadow=0.0,
     ),
 }
+
+
+def style_from_preset(name: str) -> SubtitleStyle:
+    return replace(STYLE_PRESETS.get(name, STYLE_PRESETS["standard"]))
+
+
+# --- ASS ------------------------------------------------------------------
 
 
 def _ass_escape(text: str) -> str:
@@ -136,10 +290,8 @@ def to_ass(
     height: int,
     style: SubtitleStyle | None = None,
 ) -> str:
-    style = style or SubtitleStyle()
-    font_size = style.font_size(height)
-    margin_lr = round(width * style.margin_lr_ratio)
-    margin_v = round(height * style.margin_v_ratio)
+    style = (style or SubtitleStyle()).normalized()
+    lay = style.layout(width, height)
 
     header = f"""[Script Info]
 ScriptType: v4.00+
@@ -151,7 +303,7 @@ YCbCr Matrix: TV.709
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Default,{style.font},{font_size},{style.primary},&H000000FF,{style.outline_color},{style.back_color},{-1 if style.bold else 0},0,0,0,100,100,0,0,{style.border_style},{style.outline},{style.shadow},{style.alignment},{margin_lr},{margin_lr},{margin_v},{style.encoding}
+Style: Default,{lay.font},{lay.font_size},{to_ass_color(lay.primary)},&H000000FF,{to_ass_color(lay.outline_color)},{to_ass_color(lay.back_color)},{-1 if lay.bold else 0},0,0,0,100,100,0,0,{lay.border_style},{lay.outline},{lay.shadow},{lay.alignment},{lay.margin_lr},{lay.margin_lr},{lay.margin_v},{style.encoding}
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text

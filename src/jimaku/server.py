@@ -14,12 +14,14 @@ from __future__ import annotations
 
 import contextlib
 import ipaddress
+import json
 import logging
 import shutil
 import threading
 import time
 import uuid
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -31,8 +33,21 @@ from . import __version__
 from .asr import DEFAULT_MODEL, MODEL_PRESETS, cuda_available, pick_device
 from .audio import AUDIO_SUFFIXES, VIDEO_SUFFIXES, has_ffmpeg
 from .cue import Cue, CueOptions
-from .pipeline import CancelledError, RunOptions, run_video
-from .subtitle import MEDIA_TYPES, STYLE_PRESETS, SubtitleStyle, write_subtitle
+from .pipeline import (
+    CancelledError,
+    RunOptions,
+    burn_target,
+    reburn_video,
+    run_video,
+)
+from .subtitle import (
+    MEDIA_TYPES,
+    REFERENCE_HEIGHT,
+    STYLE_PRESETS,
+    SubtitleStyle,
+    style_from_preset,
+    write_subtitle,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -69,13 +84,26 @@ class Job:
     updated: float = field(default_factory=time.time)
     options: RunOptions | None = None
     source: Path | None = None
+    mode: str = "full"  # full = 認識から / burn = 焼き込みのみ
     cancel: threading.Event = field(default_factory=threading.Event)
 
     @property
     def finished(self) -> bool:
         return self.status in ("done", "error", "cancelled")
 
+    def style(self) -> SubtitleStyle | None:
+        if self.options is None or self.options.style is None:
+            return None
+        return self.options.style.normalized()
+
     def public(self) -> dict[str, Any]:
+        style = self.style()
+        layout = None
+        if style is not None:
+            w = int(self.stats.get("width") or 0)
+            h = int(self.stats.get("height") or 0)
+            if w and h:
+                layout = style.layout(w, h).to_dict()
         return {
             "id": self.id,
             "filename": self.filename,
@@ -86,9 +114,15 @@ class Job:
             "files": self.files,
             "cues": self.cues,
             "stats": self.stats,
+            "style": style.to_dict() if style else None,
+            "layout": layout,
+            "mode": self.mode,
             "created": round(self.created, 3),
             "updated": round(self.updated, 3),
             "can_retry": bool(self.source and self.source.is_file()),
+            "can_reburn": bool(self.cues)
+            and self.source is not None
+            and self.source.is_file(),
         }
 
 
@@ -114,7 +148,7 @@ class JobStore:
         self._order: deque[str] = deque()
         self._lock = threading.Lock()
         self._worker: threading.Thread | None = None
-        self._queue: deque[tuple[str, RunOptions, Path]] = deque()
+        self._queue: deque[tuple[str, RunOptions, Path, str]] = deque()
         self._wake = threading.Event()
         self._cleanup_orphans()
 
@@ -191,7 +225,9 @@ class JobStore:
         with self._lock:
             return [self._jobs[i] for i in reversed(self._order) if i in self._jobs]
 
-    def submit(self, job: Job, opts: RunOptions, source: Path) -> None:
+    def submit(
+        self, job: Job, opts: RunOptions, source: Path, mode: str = "full"
+    ) -> None:
         with self._lock:
             if len(self._queue) >= self.max_queue:
                 raise QueueFull(
@@ -203,9 +239,10 @@ class JobStore:
             job.created = job.updated = time.time()
             job.options = opts
             job.source = source
+            job.mode = mode
             job.cancel = threading.Event()
             opts.cancel_event = job.cancel
-            self._queue.append((job.id, opts, source))
+            self._queue.append((job.id, opts, source, mode))
         self._ensure_worker()
         self._wake.set()
 
@@ -215,7 +252,7 @@ class JobStore:
             return False
         job.cancel.set()
         with self._lock:
-            for i, (qid, _, _) in enumerate(self._queue):
+            for i, (qid, _, _, _) in enumerate(self._queue):
                 if qid == job_id:
                     del self._queue[i]
                     job.status = "cancelled"
@@ -241,7 +278,7 @@ class JobStore:
         job.files = {}
         job.cues = []
         job.stats = {}
-        self.submit(job, job.options, job.source)
+        self.submit(job, job.options, job.source, mode=job.mode)
         return job
 
     # -- 実行 ----------------------------------------------------------
@@ -263,13 +300,13 @@ class JobStore:
                 self._wake.wait(timeout=1.0)
                 self._wake.clear()
                 continue
-            job_id, opts, source = item
+            job_id, opts, source, mode = item
             job = self._jobs.get(job_id)
             if job is None:
                 continue
-            self._run(job, opts, source)
+            self._run(job, opts, source, mode)
 
-    def _run(self, job: Job, opts: RunOptions, source: Path) -> None:
+    def _run(self, job: Job, opts: RunOptions, source: Path, mode: str = "full") -> None:
         job.status = "running"
         job.message = "開始"
         job.updated = time.time()
@@ -280,6 +317,9 @@ class JobStore:
             job.updated = time.time()
 
         try:
+            if mode == "burn":
+                self._reburn(job, opts, source, progress)
+                return
             result = run_video(source, opts, progress=progress)
         except CancelledError:
             job.status = "cancelled"
@@ -312,8 +352,10 @@ class JobStore:
             "words": result.words,
             "elapsed": round(result.elapsed, 2),
             "duration": round(result.media.duration, 2) if result.media else 0.0,
-            "width": result.media.display_width if result.media else 0,
-            "height": result.media.display_height if result.media else 0,
+            "width": result.width
+            or (result.media.display_width if result.media else 0),
+            "height": result.height
+            or (result.media.display_height if result.media else 0),
             "too_short": result.issues.get("too_short", 0),
             "too_fast": result.issues.get("too_fast", 0),
         }
@@ -323,21 +365,116 @@ class JobStore:
         job.updated = time.time()
         self.prune()
 
+    def _reburn(
+        self,
+        job: Job,
+        opts: RunOptions,
+        source: Path,
+        progress: Callable[[float, str], None],
+    ) -> None:
+        """認識をやり直さず, 字幕の焼き込みだけを更新する。"""
+        width = int(job.stats.get("width") or 0) or 1920
+        height = int(job.stats.get("height") or 0) or 1080
+        cues = [
+            Cue(start=float(c["start"]), end=float(c["end"]), lines=list(c["lines"]))
+            for c in job.cues
+        ]
+        if not cues:
+            raise RuntimeError("字幕がありません。先に認識を実行してください")
+
+        out = burn_target(source, opts)
+        reburn_video(
+            source,
+            cues,
+            out=out,
+            width=width,
+            height=height,
+            style=opts.style,
+            crf=opts.crf,
+            preset=opts.preset,
+            progress=progress,
+        )
+        job.paths["hardsub"] = out
+        job.files = {key: f"/api/jobs/{job.id}/files/{key}" for key in job.paths}
+        job.stats["hardsub_stale"] = False
+        job.status = "done"
+        job.progress = 1.0
+        job.message = "焼き直し完了"
+        job.updated = time.time()
+
 
 # --- ヘルパ ---------------------------------------------------------------
 
 
-def _style_from(name: str, font: str | None, scale: float | None) -> SubtitleStyle:
-    base = STYLE_PRESETS.get(name, STYLE_PRESETS["standard"])
-    if font or scale:
-        from dataclasses import replace
+_TRUE = {"true", "1", "yes", "on"}
+_FALSE = {"false", "0", "no", "off"}
 
-        return replace(
-            base,
-            font=font or base.font,
-            size_ratio=scale or base.size_ratio,
-        )
-    return base
+
+def _as_bool(value: Any) -> bool:
+    """真偽値を厳密に解釈する ("false" を True にしない)。"""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        v = value.strip().lower()
+        if v in _TRUE:
+            return True
+        if v in _FALSE:
+            return False
+    raise ValueError(f"真偽値として解釈できません: {value!r}")
+
+
+def _apply_style(base: SubtitleStyle, data: dict[str, Any]) -> SubtitleStyle:
+    """スタイルの上書きを適用する。
+
+    サイズ系は **1080p 換算 px** を受け取り, 内部の比率へ変換する。
+    ASS の数値と UI のスライダーを同じ単位で扱うため。
+    """
+    from dataclasses import replace
+
+    changes: dict[str, Any] = {}
+    if data.get("font"):
+        changes["font"] = str(data["font"])
+    if data.get("fontSizePx") is not None:
+        changes["size_ratio"] = float(data["fontSizePx"]) / REFERENCE_HEIGHT
+    if data.get("outlinePx") is not None:
+        changes["outline"] = float(data["outlinePx"])
+    if data.get("shadowPx") is not None:
+        changes["shadow"] = float(data["shadowPx"])
+    if data.get("marginPx") is not None:
+        changes["margin_v_ratio"] = float(data["marginPx"]) / REFERENCE_HEIGHT
+    if data.get("bold") is not None:
+        changes["bold"] = _as_bool(data["bold"])
+    if data.get("position"):
+        changes["position"] = str(data["position"])
+    if data.get("borderStyle") is not None:
+        changes["border_style"] = int(data["borderStyle"])
+    for key, field_name in (
+        ("primary", "primary"),
+        ("outlineColor", "outline_color"),
+        ("backColor", "back_color"),
+    ):
+        if data.get(key):
+            changes[field_name] = str(data[key])
+    return replace(base, **changes).normalized()
+
+
+def _style_from(name: str, style_json: str | None = None) -> SubtitleStyle:
+    """プリセット名 + JSON 上書きからスタイルを作る。"""
+    base = style_from_preset(name)
+    if not style_json:
+        return base.normalized()
+    try:
+        data = json.loads(style_json)
+    except json.JSONDecodeError as exc:
+        raise HTTPException(400, "style_json が不正な JSON です") from exc
+    if not isinstance(data, dict):
+        raise HTTPException(400, "style_json はオブジェクトで指定してください")
+    try:
+        return _apply_style(base, data)
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(400, f"スタイルの値が不正です: {exc}") from exc
 
 
 def _host_allowed(host: str, allowed: set[str]) -> bool:
@@ -509,8 +646,7 @@ def create_app(
         tail: float = Form(0.2),
         lead_in: float = Form(0.0),
         style: str = Form("standard"),
-        font: str | None = Form(None),
-        font_scale: float | None = Form(None),
+        style_json: str = Form(""),
         burn_video: bool = Form(burn),
         formats: str = Form("srt,vtt,txt"),
     ) -> JSONResponse:
@@ -566,8 +702,10 @@ def create_app(
             ).normalized(),
             formats=formats_list,
             burn=burn_video,
-            style=_style_from(style, font, font_scale),
+            style=_style_from(style, style_json),
         )
+        if "ass" not in opts.formats:
+            opts.formats.append("ass")
         try:
             store.submit(job, opts, dest)
         except QueueFull as exc:
@@ -651,6 +789,65 @@ def create_app(
             job.stats["hardsub_stale"] = True
         job.updated = time.time()
         return JSONResponse(job.public())
+
+    @app.patch("/api/jobs/{job_id}/style")
+    async def update_style(job_id: str, request: Request) -> JSONResponse:
+        """スタイルを変更する。プレビューはこの戻り値の layout を使う。"""
+        job = store.get(job_id)
+        if job is None:
+            raise HTTPException(404, "ジョブが見つかりません")
+        if job.status == "running":
+            raise HTTPException(409, "処理中はスタイルを変更できません")
+        if job.options is None:
+            raise HTTPException(409, "ジョブが初期化されていません")
+
+        try:
+            data = await request.json()
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise HTTPException(400, "本文が不正な JSON です") from exc
+        if not isinstance(data, dict):
+            raise HTTPException(400, "オブジェクトで指定してください")
+
+        base = job.style() or style_from_preset("standard")
+        try:
+            style = _apply_style(base, data)
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(400, f"スタイルの値が不正です: {exc}") from exc
+
+        job.options.style = style
+        width = int(job.stats.get("width") or 0) or 1920
+        height = int(job.stats.get("height") or 0) or 1080
+        # ASS サイドカーがあれば即座に反映する (SRT/VTT はスタイル非依存)
+        if "ass" in job.paths:
+            write_subtitle(
+                job.paths["ass"],
+                [Cue(start=c["start"], end=c["end"], lines=list(c["lines"]))
+                 for c in job.cues],
+                "ass",
+                width=width,
+                height=height,
+                style=style,
+            )
+        if "hardsub" in job.paths:
+            job.stats["hardsub_stale"] = True
+        job.updated = time.time()
+        return JSONResponse(job.public())
+
+    @app.post("/api/jobs/{job_id}/reburn")
+    def reburn(job_id: str) -> JSONResponse:
+        """現在の字幕とスタイルで焼き込み動画を作り直す (認識はしない)。"""
+        job = store.get(job_id)
+        if job is None:
+            raise HTTPException(404, "ジョブが見つかりません")
+        if job.options is None or job.source is None or not job.cues:
+            raise HTTPException(409, "先に認識を実行してください")
+        if job.status == "running":
+            raise HTTPException(409, "処理中です")
+        try:
+            store.submit(job, job.options, job.source, mode="burn")
+        except QueueFull as exc:
+            raise HTTPException(429, str(exc)) from exc
+        return JSONResponse({"id": job.id}, status_code=202)
 
     @app.get("/api/jobs/{job_id}/files/{key}")
     def job_file(job_id: str, key: str) -> FileResponse:

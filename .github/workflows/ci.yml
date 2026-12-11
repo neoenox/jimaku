@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: ${{ matrix.os }} / python ${{ matrix.python }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+        python: ["3.12"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: uv をセットアップ
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: ffmpeg と日本語フォント (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg fonts-noto-cjk
+
+      - name: ffmpeg の確認 (Windows はプリインストール)
+        shell: bash
+        run: ffmpeg -version | head -2
+
+      - name: 依存関係を同期
+        run: uv sync --frozen
+
+      - name: 整形・静的解析
+        run: uvx ruff check src tests
+
+      - name: テスト
+        run: uv run pytest -q
+
+      - name: 動作環境の確認
+        run: uv run jimaku doctor

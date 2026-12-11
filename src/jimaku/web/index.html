@@ -99,14 +99,51 @@
         <div class="preview-controls">
           <button class="chip" id="ch-vertical" type="button">縦動画 (9:16)</button>
           <button class="chip" id="ch-safe" type="button">セーフエリア</button>
-          <label class="inline">文字サイズ
-            <input type="range" id="prev-font" min="50" max="140" step="5" value="100">
+        </div>
+        <p class="hint">
+          表示サイズ・位置・縁取りは焼き込み（ASS）と同じ数値から描いています。
+          字形はフォントにより微妙に異なります。
+        </p>
+      </div>
+
+      <h2 class="sect" id="style-title">スタイル</h2>
+      <div class="style-editor" id="style-editor">
+        <div class="style-grid">
+          <label>文字色
+            <input type="color" id="st-primary">
           </label>
-          <label class="inline">位置
-            <input type="range" id="prev-pos" min="2" max="40" step="1" value="6">
+          <label>縁取り色
+            <input type="color" id="st-outline-color">
+          </label>
+          <label>縁取り <output id="st-outline-out">2.6</output> px <small>1080p換算</small>
+            <input type="range" id="st-outline" min="0" max="8" step="0.2" value="2.6">
+          </label>
+          <label>影 <output id="st-shadow-out">0.8</output> px <small>1080p換算</small>
+            <input type="range" id="st-shadow" min="0" max="6" step="0.2" value="0.8">
+          </label>
+          <label>文字サイズ <output id="st-size-out">56</output> px <small>1080p換算</small>
+            <input type="range" id="st-size" min="20" max="120" step="1" value="56">
+          </label>
+          <label>余白 <output id="st-margin-out">49</output> px <small>1080p換算</small>
+            <input type="range" id="st-margin" min="0" max="300" step="1" value="49">
+          </label>
+          <label>位置
+            <select id="st-position">
+              <option value="bottom">下</option>
+              <option value="middle">中央</option>
+              <option value="top">上</option>
+            </select>
+          </label>
+          <label class="check">
+            <input type="checkbox" id="st-bold">
+            <span>太字</span>
           </label>
         </div>
-        <p class="hint">焼き込みには「設定」のスタイルが使われます。ここでの調整は確認用です。</p>
+        <div class="style-actions">
+          <button class="btn primary" id="btn-reburn" type="button">この設定で焼き直す</button>
+          <span class="save-msg" id="st-msg"></span>
+        </div>
+        <p class="hint" id="st-numbers"></p>
       </div>
 
       <h2 class="sect" id="edit-title">字幕の修正</h2>

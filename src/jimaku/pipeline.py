@@ -14,7 +14,13 @@ from .asr import DEFAULT_MODEL, TranscribeOptions, Transcriber
 from .audio import AUDIO_SUFFIXES, MediaInfo, decode_audio, probe
 from .burn import BurnOptions, burn_in, embed_softsub
 from .cue import Cue, CueOptions, Word, build_cues, timing_issues
-from .subtitle import SubtitleStyle, reading_speed, total_chars, write_subtitle
+from .subtitle import (
+    StyleLayout,
+    SubtitleStyle,
+    reading_speed,
+    total_chars,
+    write_subtitle,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -68,6 +74,15 @@ class RunResult:
     elapsed: float = 0.0
     language: str | None = None
     issues: dict[str, int] = field(default_factory=dict)
+    style: SubtitleStyle | None = None
+    width: int = 0
+    height: int = 0
+
+    def layout(self) -> StyleLayout | None:
+        """焼き込み・プレビュー共通の描画値。"""
+        if self.style is None or not self.width or not self.height:
+            return None
+        return self.style.layout(self.width, self.height)
 
     @property
     def cue_count(self) -> int:
@@ -94,6 +109,13 @@ def _out_base(video: Path, opts: RunOptions) -> Path:
 
 def _burn_container(video: Path) -> str:
     return ".mkv" if video.suffix.lower() == ".mkv" else ".mp4"
+
+
+def burn_target(video: Path, opts: RunOptions | None = None) -> Path:
+    """焼き込み動画の出力パス。"""
+    opts = opts or RunOptions()
+    base = _out_base(video, opts)
+    return base.with_name(f"{base.name}{opts.burn_suffix}{_burn_container(video)}")
 
 
 def run_video(
@@ -182,7 +204,7 @@ def run_video(
     if opts.burn:
         _check_cancel(opts)
         report(0.88, "字幕を焼き込み中")
-        out = base.with_name(f"{base.name}{opts.burn_suffix}{_burn_container(video)}")
+        out = burn_target(video, opts)
         burn_in(
             video,
             cues,
@@ -265,4 +287,37 @@ def run_video(
         elapsed=elapsed,
         language=opts.language,
         issues=issues,
+        style=(opts.style or SubtitleStyle()).normalized(),
+        width=width,
+        height=height,
     )
+
+
+def reburn_video(
+    source: Path,
+    cues: list[Cue],
+    *,
+    out: Path,
+    width: int,
+    height: int,
+    style: SubtitleStyle | None = None,
+    crf: int = 18,
+    preset: str = "medium",
+    progress: ProgressCB | None = None,
+) -> Path:
+    """字幕を作り直さずに焼き込みだけやり直す。
+
+    スタイルを変えたときの反映に使う (認識のやり直しはしない)。
+    """
+    report = progress or (lambda *_: None)
+    report(0.2, "字幕を焼き込み中")
+    path = burn_in(
+        source,
+        cues,
+        out,
+        width=width,
+        height=height,
+        opts=BurnOptions(crf=crf, preset=preset, style=style),
+    )
+    report(1.0, "完了")
+    return path

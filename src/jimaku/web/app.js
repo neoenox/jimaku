@@ -81,6 +81,11 @@ const state = {
   cues: [],
   videoReady: false,
   uploadeAbort: null,
+  layout: null,
+  style: null,
+  videoW: 0,
+  videoH: 0,
+  styleTimer: null,
 };
 
 // ===================================================================
@@ -207,15 +212,29 @@ function bindButtons() {
   $("#ch-vertical").addEventListener("click", (e) => {
     $("#stage").classList.toggle("vertical");
     e.currentTarget.classList.toggle("on");
-    layoutSubtitle();
+    applyLayout();
   });
   $("#ch-safe").addEventListener("click", (e) => {
     const area = $("#safe-area");
     area.hidden = !area.hidden;
     e.currentTarget.classList.toggle("on", !area.hidden);
   });
-  $("#prev-font").addEventListener("input", layoutSubtitle);
-  $("#prev-pos").addEventListener("input", layoutSubtitle);
+
+  // スタイル変更は即座にプレビューへ, サーバへは少し待ってから送る
+  // (サーバの layout() が ASS とプレビューの共通の出所)
+  for (const id of [
+    "st-primary", "st-outline-color", "st-outline", "st-shadow",
+    "st-size", "st-margin", "st-position", "st-bold",
+  ]) {
+    $(`#${id}`).addEventListener("input", pushStyle);
+    $(`#${id}`).addEventListener("change", pushStyle);
+  }
+  $("#btn-reburn").addEventListener("click", reburn);
+
+  // ステージの大きさが変わったら描き直す
+  if (typeof ResizeObserver !== "undefined") {
+    new ResizeObserver(() => applyLayout()).observe($("#stage"));
+  }
 }
 
 // ===================================================================
@@ -339,9 +358,9 @@ function poll() {
     else if (job.status === "queued") setStatus("queued", "順番待ち");
 
     if (job.status === "done") {
-      setStatus("done", "完了");
+      setStatus("done", job.mode === "burn" ? "焼き直し完了" : "完了");
       setProgress(1);
-      renderResult(job);
+      renderResult(job, job.mode === "burn");
       refreshHistory();
       return;
     }
@@ -429,7 +448,7 @@ function resetResult() {
   state.videoReady = false;
 }
 
-function renderResult(job) {
+function renderResult(job, keepPlayer = false) {
   $("#job-error").hidden = true;
   $("#job-result").hidden = false;
   $("#job-actions").hidden = true;
@@ -484,8 +503,15 @@ function renderResult(job) {
     end: c.end,
     lines: [...c.lines],
   }));
-  renderEditor();
-  setupPlayer(job);
+  // 動画の実寸は stats にもある。メタデータ読み込み前でも正しい比率で描けるようにする
+  state.videoW = Number(job.stats?.width || 0) || state.videoW;
+  state.videoH = Number(job.stats?.height || 0) || state.videoH;
+  setupStyle(job);
+  if (!keepPlayer) {
+    renderEditor();
+    setupPlayer(job);
+  }
+  syncOverlay(true);
 }
 
 function setupPlayer(job) {
@@ -496,8 +522,13 @@ function setupPlayer(job) {
   if (!src) return;
   player.src = src;
   state.videoReady = true;
-  player.addEventListener("loadedmetadata", layoutSubtitle, { once: true });
-  layoutSubtitle();
+  const onMeta = () => {
+    state.videoW = player.videoWidth || 0;
+    state.videoH = player.videoHeight || 0;
+    applyLayout();
+  };
+  player.addEventListener("loadedmetadata", onMeta, { once: true });
+  if (player.readyState >= 1) onMeta();
 }
 
 function activeCue(t) {
@@ -519,6 +550,8 @@ function syncOverlay(force = false) {
   if (cue) {
     for (const line of cue.lines) overlay.append(el("span", {}, line));
   }
+  // 行を組み直したら, サーバ layout に基づく寸法を当て直す
+  applyLayout();
   // エディタ側のハイライト
   const rows = $("#editor").children;
   for (let i = 0; i < rows.length; i += 1) {
@@ -526,14 +559,188 @@ function syncOverlay(force = false) {
   }
 }
 
-function layoutSubtitle() {
+// -------------------------------------------------------------------
+// プレビューの描画
+//
+// サーバが返す layout は「動画座標の px」。ここでは
+//   画面px = 動画px × (表示されている動画の高さ / 動画の高さ)
+// だけを掛ける。ASS の Fontsize / Outline / Shadow / MarginV と
+// 同じ数値なので, 焼き込み結果とそのまま対応する。
+// -------------------------------------------------------------------
+
+function videoRect() {
   const stage = $("#stage");
+  const sw = stage.clientWidth;
+  const sh = stage.clientHeight;
+  const vw = state.videoW || 16;
+  const vh = state.videoH || 9;
+  const scale = Math.min(sw / vw, sh / vh);
+  const w = vw * scale;
+  const h = vh * scale;
+  return { x: (sw - w) / 2, y: (sh - h) / 2, w, h, scale };
+}
+
+function outlineShadow(radius, color, count = 32) {
+  const parts = [];
+  for (let i = 0; i < count; i += 1) {
+    const a = (i / count) * Math.PI * 2;
+    parts.push(
+      `${(Math.cos(a) * radius).toFixed(2)}px ${(Math.sin(a) * radius).toFixed(2)}px 0 ${color}`
+    );
+  }
+  return parts.join(",");
+}
+
+function applyLayout() {
+  const lay = state.layout;
   const overlay = $("#sub-overlay");
-  const scale = Number($("#prev-font").value) / 100;
-  const base = Math.max(11, stage.clientHeight * 0.055 * scale);
-  overlay.style.fontSize = `${base}px`;
-  overlay.style.bottom = `${Number($("#prev-pos").value)}%`;
-  syncOverlay(true);
+  if (!lay) {
+    overlay.hidden = true;
+    return;
+  }
+  overlay.hidden = false;
+
+  const r = videoRect();
+  const f = r.scale;
+  const s = overlay.style;
+  s.left = `${r.x}px`;
+  s.top = `${r.y}px`;
+  s.width = `${r.w}px`;
+  s.height = `${r.h}px`;
+  s.fontFamily = `"${lay.font}", "Yu Gothic UI", "Hiragino Sans", sans-serif`;
+  s.fontSize = `${lay.fontSize * f}px`;
+  s.fontWeight = lay.bold ? "700" : "400";
+  s.color = lay.primary;
+  s.lineHeight = "1.25";
+
+  const box = lay.borderStyle === 3;
+  const outline = box ? 0 : Math.max(0, lay.outline * f);
+  const shadow = Math.max(0, lay.shadow * f);
+  const shadows = [];
+  if (outline > 0.01) shadows.push(outlineShadow(outline, lay.outlineColor));
+  if (shadow > 0.01) {
+    shadows.push(`${shadow.toFixed(2)}px ${shadow.toFixed(2)}px 0 ${lay.backColor}`);
+  }
+  s.textShadow = shadows.length ? shadows.join(",") : "none";
+
+  const margin = Math.max(0, lay.marginV * f);
+  const justify = { bottom: "flex-end", top: "flex-start", middle: "center" };
+  s.justifyContent = justify[lay.position] || "flex-end";
+  s.paddingTop = lay.position === "top" ? `${margin}px` : "0";
+  s.paddingBottom = lay.position === "bottom" ? `${margin}px` : "0";
+
+  for (const span of overlay.children) {
+    span.style.background = box ? lay.backColor : "transparent";
+    span.style.padding = box
+      ? `${(lay.fontSize * f * 0.07).toFixed(1)}px ${(lay.fontSize * f * 0.16).toFixed(1)}px`
+      : "0";
+  }
+}
+
+// -------------------------------------------------------------------
+// スタイル編集
+// -------------------------------------------------------------------
+
+const toHex6 = (value) => {
+  const v = String(value || "#ffffff").replace("#", "");
+  return `#${v.slice(0, 6)}`;
+};
+
+function updateStyleNumbers() {
+  $("#st-outline-out").textContent = Number($("#st-outline").value).toFixed(1);
+  $("#st-shadow-out").textContent = Number($("#st-shadow").value).toFixed(1);
+  $("#st-size-out").textContent = $("#st-size").value;
+  $("#st-margin-out").textContent = $("#st-margin").value;
+
+  const lay = state.layout;
+  if (lay) {
+    $("#st-numbers").textContent =
+      `この動画 (${state.videoW}×${state.videoH}) での実際の値: ` +
+      `文字 ${lay.fontSize}px / 縁取り ${lay.outline}px / 影 ${lay.shadow}px / ` +
+      `余白 ${lay.marginV}px / 位置 ${lay.position}`;
+  }
+}
+
+function setupStyle(job) {
+  state.style = job.style || null;
+  state.layout = job.layout || null;
+  const has = !!state.style && !!state.layout;
+  $("#style-title").hidden = !has;
+  $("#style-editor").hidden = !has;
+  if (!has) {
+    applyLayout();
+    return;
+  }
+  const st = state.style;
+  $("#st-primary").value = toHex6(st.primary);
+  $("#st-outline-color").value = toHex6(st.outlineColor);
+  $("#st-outline").value = st.outlinePx;
+  $("#st-shadow").value = st.shadowPx;
+  $("#st-size").value = st.fontSizePx;
+  $("#st-margin").value = st.marginPx;
+  $("#st-position").value = st.position;
+  $("#st-bold").checked = st.bold;
+  updateStyleNumbers();
+  applyLayout();
+}
+
+function collectStyle() {
+  return {
+    primary: $("#st-primary").value,
+    outlineColor: $("#st-outline-color").value,
+    outlinePx: Number($("#st-outline").value),
+    shadowPx: Number($("#st-shadow").value),
+    fontSizePx: Number($("#st-size").value),
+    marginPx: Number($("#st-margin").value),
+    position: $("#st-position").value,
+    bold: $("#st-bold").checked,
+  };
+}
+
+function pushStyle() {
+  updateStyleNumbers();
+  clearTimeout(state.styleTimer);
+  state.styleTimer = setTimeout(async () => {
+    if (!state.jobId || !state.style) return;
+    const msg = $("#st-msg");
+    try {
+      const job = await (
+        await api(`/api/jobs/${state.jobId}/style`, { method: "PATCH", json: collectStyle() })
+      ).json();
+      state.style = job.style;
+      state.layout = job.layout;
+      msg.className = "save-msg";
+      msg.textContent = "プレビューに反映しました";
+      updateStyleNumbers();
+      syncOverlay(true);
+    } catch (err) {
+      msg.className = "save-msg err";
+      msg.textContent = err.message;
+    }
+  }, 220);
+}
+
+async function reburn() {
+  if (!state.jobId) return;
+  const btn = $("#btn-reburn");
+  const msg = $("#st-msg");
+  btn.disabled = true;
+  btn.textContent = "焼き直しています…";
+  msg.className = "save-msg";
+  msg.textContent = "";
+  try {
+    await api(`/api/jobs/${state.jobId}/reburn`, { method: "POST" });
+    setStatus("queued", "順番待ち");
+    setProgress(0);
+    state.startedAt = performance.now();
+    poll();
+  } catch (err) {
+    msg.className = "save-msg err";
+    msg.textContent = err.message;
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "この設定で焼き直す";
+  }
 }
 
 // ===================================================================
@@ -671,7 +878,8 @@ async function deleteJob(job) {
     }
     refreshHistory();
   } catch (err) {
-    alert(err.message);
+    $("#job-error").hidden = false;
+    $("#job-error").textContent = err.message;
   }
 }
 

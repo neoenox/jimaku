@@ -141,4 +141,7 @@ def fake_run_result(source: Path, formats: list[str]) -> RunResult:
         words=12,
         elapsed=0.5,
         issues={"too_short": 0, "too_fast": 0},
+        style=None,
+        width=640,
+        height=360,
     )

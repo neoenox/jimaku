@@ -1,0 +1,308 @@
+"""描画の一致テスト。
+
+ここが本ツールの要: **プレビューの数値と焼き込み結果が一致すること**を検証する。
+
+1. 数値の一致 (ffmpeg 不要)
+   ``SubtitleStyle.layout()`` が返す値と, 生成した ASS の Style 行が同じであること。
+   Web プレビューはこの layout に「表示高さ / 動画高さ」を掛けるだけなので,
+   ここが一致していれば幾何は一致する。
+
+2. 実際の焼き込み結果 (ffmpeg 必要)
+   出力フレームをデコードして, 文字の位置・色・縁取りが指定どおりかを見る。
+"""
+
+from __future__ import annotations
+
+import platform
+import re
+import subprocess
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from jimaku.burn import burn_in
+from jimaku.cue import Cue
+from jimaku.subtitle import (
+    REFERENCE_HEIGHT,
+    SubtitleStyle,
+    style_from_preset,
+    to_ass,
+    to_ass_color,
+)
+
+from .conftest import requires_ffmpeg
+
+# --- 1. 数値の一致 --------------------------------------------------------
+
+
+def parse_ass_style(text: str) -> dict[str, str]:
+    """ASS の Style 行を辞書にする。"""
+    names = [
+        "Name", "Fontname", "Fontsize", "PrimaryColour", "SecondaryColour",
+        "OutlineColour", "BackColour", "Bold", "Italic", "Underline", "StrikeOut",
+        "ScaleX", "ScaleY", "Spacing", "Angle", "BorderStyle", "Outline", "Shadow",
+        "Alignment", "MarginL", "MarginR", "MarginV", "Encoding",
+    ]
+    m = re.search(r"^Style: (.*)$", text, re.MULTILINE)
+    assert m, "Style 行がありません"
+    values = m.group(1).split(",")
+    return dict(zip(names, values, strict=False))
+
+
+@pytest.mark.parametrize("width,height", [(1920, 1080), (1280, 720), (3840, 2160)])
+def test_ass_style_matches_layout(width: int, height: int) -> None:
+    """ASS に書かれる値が layout() と完全に一致すること。"""
+    style = style_from_preset("standard")
+    lay = style.layout(width, height)
+    fields = parse_ass_style(to_ass([], width=width, height=height, style=style))
+
+    assert int(fields["Fontsize"]) == lay.font_size
+    assert float(fields["Outline"]) == pytest.approx(lay.outline)
+    assert float(fields["Shadow"]) == pytest.approx(lay.shadow)
+    assert int(fields["Alignment"]) == lay.alignment
+    assert int(fields["MarginV"]) == lay.margin_v
+    assert int(fields["MarginL"]) == lay.margin_lr
+    assert int(fields["MarginR"]) == lay.margin_lr
+    assert int(fields["BorderStyle"]) == lay.border_style
+    assert fields["Fontname"] == lay.font
+    assert fields["PrimaryColour"] == to_ass_color(lay.primary)
+    assert fields["OutlineColour"] == to_ass_color(lay.outline_color)
+    assert fields["Bold"] == ("-1" if lay.bold else "0")
+
+
+def test_preview_scale_formula() -> None:
+    """プレビューは layout に比率を掛けるだけ, という約束を固定する。
+
+    JS 側の ``表示px = 動画px * (ステージ上の動画高さ / 動画の高さ)`` と同じ計算。
+    """
+    style = style_from_preset("standard")
+    lay = style.layout(1920, 1080)
+    # 1080p 動画を 540px の高さで表示 → 0.5 倍
+    scale = 540 / 1080
+    assert lay.font_size * scale == pytest.approx(28.0)
+    assert lay.margin_v * scale == pytest.approx(24.5)
+    assert lay.outline * scale == pytest.approx(1.3)
+
+
+def test_layout_contract_for_ui() -> None:
+    """UI が依存するキーが揃っていること (改名でプレビューが壊れるのを防ぐ)。"""
+    lay = style_from_preset("standard").layout(1920, 1080).to_dict()
+    for key in (
+        "font", "fontSize", "bold", "primary", "outlineColor", "backColor",
+        "outline", "shadow", "alignment", "position", "marginV", "marginLR",
+        "borderStyle",
+    ):
+        assert key in lay, f"UI が必要とするキー {key} がありません"
+    assert lay["fontSize"] > 0
+    assert lay["position"] in {"bottom", "middle", "top"}
+
+
+@pytest.mark.parametrize(
+    ("position", "alignment"),
+    [("bottom", 2), ("middle", 5), ("top", 8)],
+)
+def test_position_maps_to_alignment(position: str, alignment: int) -> None:
+    style = SubtitleStyle(position=position)
+    assert style.layout(1920, 1080).alignment == alignment
+
+
+def test_outline_scales_with_video_height() -> None:
+    """縁取りは 1080p 基準で指定し, 解像度に比例させる。"""
+    style = SubtitleStyle(outline=4.0)
+    # 小数第3位で丸めるので 0.002px の許容で比較する
+    assert style.layout(1920, 1080).outline == pytest.approx(4.0, abs=0.002)
+    assert style.layout(1280, 720).outline == pytest.approx(
+        4.0 * 720 / REFERENCE_HEIGHT, abs=0.002
+    )
+    assert style.layout(640, 360).outline == pytest.approx(
+        4.0 * 360 / REFERENCE_HEIGHT, abs=0.002
+    )
+
+
+def test_style_normalized_clamps_values() -> None:
+    style = SubtitleStyle(
+        size_ratio=99.0, outline=-5.0, margin_v_ratio=9.0, position="nonsense"
+    ).normalized()
+    assert 0.0 < style.size_ratio <= 0.15
+    assert style.outline >= 0.0
+    assert style.margin_v_ratio <= 0.4
+    assert style.position == "bottom"
+
+
+def test_style_dict_roundtrip() -> None:
+    """to_dict の px 表現から元の比率に戻せること。"""
+    style = SubtitleStyle(size_ratio=0.05, outline=3.0, shadow=1.5, margin_v_ratio=0.08)
+    data = style.to_dict()
+    assert data["fontSizePx"] == round(0.05 * REFERENCE_HEIGHT)
+    assert data["outlinePx"] == pytest.approx(3.0)
+    assert data["marginPx"] == round(0.08 * REFERENCE_HEIGHT)
+
+
+# --- 2. 焼き込み結果 ------------------------------------------------------
+
+
+# 画素検証は libass のフォント解決に依存する。Windows 以外では
+# 日本語フォントの有無で結果が変わるためスキップする (数値一致の検証は全環境で行う)。
+requires_render = pytest.mark.skipif(
+    platform.system() != "Windows",
+    reason="描画の画素検証はフォント解決が環境依存のため Windows のみ",
+)
+
+BLACK_MP4_W, BLACK_MP4_H = 640, 360
+BLACK_MP4_SECONDS = 2
+
+
+@pytest.fixture
+def black_video(tmp_path: Path) -> Path:
+    out = tmp_path / "black.mp4"
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-v", "error",
+            "-f", "lavfi",
+            "-i", f"color=c=black:s={BLACK_MP4_W}x{BLACK_MP4_H}:d={BLACK_MP4_SECONDS}:r=10",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p",
+            str(out),
+        ],
+        check=True,
+    )
+    return out
+
+
+def grab_frame(video: Path, t: float = 1.0) -> np.ndarray:
+    """1フレームを RGB の numpy 配列で取り出す。"""
+    proc = subprocess.run(
+        [
+            "ffmpeg", "-v", "error",
+            "-ss", str(t), "-i", str(video),
+            "-frames:v", "1",
+            "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1",
+        ],
+        capture_output=True,
+        check=True,
+    )
+    data = np.frombuffer(proc.stdout, dtype=np.uint8)
+    assert data.size == BLACK_MP4_W * BLACK_MP4_H * 3, "フレームを取得できませんでした"
+    return data.reshape(BLACK_MP4_H, BLACK_MP4_W, 3)
+
+
+
+def burn_with_style(tmp_path: Path, video: Path, style: SubtitleStyle) -> Path:
+    from jimaku.burn import BurnOptions
+
+    out = tmp_path / f"styled_{style.position}_{style.outline:.0f}.mp4"
+    burn_in(
+        video,
+        [Cue(0.0, BLACK_MP4_SECONDS, ["テスト"])],
+        out,
+        width=BLACK_MP4_W,
+        height=BLACK_MP4_H,
+        opts=BurnOptions(style=style),
+    )
+    return out
+
+
+def ink_bbox(frame: np.ndarray, threshold: int = 120) -> tuple[int, int, int, int]:
+    """明るい画素の外接矩形 (x0, y0, x1, y1)。"""
+    mask = frame.max(axis=2) > threshold
+    ys, xs = np.nonzero(mask)
+    assert xs.size > 0, "字幕が描画されていません"
+    return int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max())
+
+
+@requires_ffmpeg
+@requires_render
+@pytest.mark.parametrize("position", ["bottom", "top"])
+def test_burn_places_text_where_specified(
+    tmp_path: Path, black_video: Path, position: str
+) -> None:
+    style = SubtitleStyle(position=position, primary="#ffffff")
+    out = burn_with_style(tmp_path, black_video, style)
+    _, y0, _, y1 = ink_bbox(grab_frame(out))
+
+    if position == "bottom":
+        assert y0 > BLACK_MP4_H * 0.5, "下端指定なのに上半分に出ています"
+    else:
+        assert y1 < BLACK_MP4_H * 0.5, "上端指定なのに下半分に出ています"
+
+
+@requires_ffmpeg
+@requires_render
+def test_burn_middle_is_centered(tmp_path: Path, black_video: Path) -> None:
+    style = SubtitleStyle(position="middle", primary="#ffffff")
+    out = burn_with_style(tmp_path, black_video, style)
+    _, y0, _, y1 = ink_bbox(grab_frame(out))
+    center = (y0 + y1) / 2
+    assert abs(center - BLACK_MP4_H / 2) < BLACK_MP4_H * 0.12
+
+
+@requires_ffmpeg
+@requires_render
+def test_burn_margin_moves_text_by_the_right_amount(
+    tmp_path: Path, black_video: Path
+) -> None:
+    """余白の差が, 実際の画面上の移動量として現れること (単位の取り違え検出)。"""
+    small = SubtitleStyle(position="bottom", margin_v_ratio=0.02, primary="#ffffff")
+    large = SubtitleStyle(position="bottom", margin_v_ratio=0.15, primary="#ffffff")
+
+    _, _, _, y1_small = ink_bbox(grab_frame(burn_with_style(tmp_path, black_video, small)))
+    _, _, _, y1_large = ink_bbox(grab_frame(burn_with_style(tmp_path, black_video, large)))
+
+    expected = (0.15 - 0.02) * BLACK_MP4_H  # 約 47px
+    assert (y1_small - y1_large) == pytest.approx(expected, abs=expected * 0.35)
+
+
+@requires_ffmpeg
+@requires_render
+def test_burn_uses_primary_color(tmp_path: Path, black_video: Path) -> None:
+    style = SubtitleStyle(position="bottom", primary="#ff0000", outline=0.0, shadow=0.0)
+    frame = grab_frame(burn_with_style(tmp_path, black_video, style))
+    bright = frame[frame.max(axis=2) > 120]
+    assert bright.size > 0
+    mean = bright.mean(axis=0)
+    assert mean[0] > mean[1] + 40 and mean[0] > mean[2] + 40, (
+        f"文字色が赤になっていません: {mean}"
+    )
+
+
+@requires_ffmpeg
+@requires_render
+def test_burn_uses_outline_color_and_width(tmp_path: Path, black_video: Path) -> None:
+    """縁取りの色と太さが実際に効いていること。"""
+    # 360p では 1080p 基準値の 1/3 になるので, 実効 2px 以上になる値を選ぶ
+    thin = SubtitleStyle(
+        position="bottom", primary="#ff0000", outline_color="#00ff00",
+        outline=6.0, shadow=0.0,
+    )
+    thick = SubtitleStyle(
+        position="bottom", primary="#ff0000", outline_color="#00ff00",
+        outline=16.0, shadow=0.0,
+    )
+
+    def green_count(style: SubtitleStyle) -> int:
+        frame = grab_frame(burn_with_style(tmp_path, black_video, style))
+        g = frame[:, :, 1].astype(int)
+        r = frame[:, :, 0].astype(int)
+        return int(((g > 120) & (r < 100)).sum())
+
+    assert green_count(thin) > 0, "縁取り色が描画されていません"
+    assert green_count(thick) > green_count(thin) * 1.4, (
+        "縁取りを太くしても緑の画素が増えていません"
+    )
+
+
+@requires_ffmpeg
+def test_burn_rejects_unknown_output_and_cleans_up(tmp_path: Path) -> None:
+    """焼き込みが失敗したら中途半端なファイルを残さない。"""
+    broken = tmp_path / "broken.mp4"
+    broken.write_bytes(b"not a video")
+    out = tmp_path / "out.mp4"
+    with pytest.raises(RuntimeError):
+        burn_in(
+            broken,
+            [Cue(0.0, 1.0, ["テスト"])],
+            out,
+            width=BLACK_MP4_W,
+            height=BLACK_MP4_H,
+        )
+    assert not out.exists()

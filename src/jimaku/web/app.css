@@ -542,3 +542,51 @@ label.inline input[type="range"] { width: 110px; }
 
 .save-msg { font-size: 12px; color: var(--accent-2); }
 .save-msg.err { color: var(--danger); }
+
+/* --- スタイル編集 --- */
+
+.style-editor {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--panel-2);
+  padding: 14px 16px;
+}
+
+.style-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 12px 18px;
+}
+
+.style-grid input[type="color"] {
+  width: 100%;
+  height: 30px;
+  padding: 2px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  cursor: pointer;
+}
+
+.style-actions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-top: 14px;
+  flex-wrap: wrap;
+}
+
+/* プレビューの字幕はサーバの layout から描く (CSS 側で位置を決めない) */
+.sub-overlay {
+  position: absolute;
+  display: flex;
+  flex-direction: column;
+  pointer-events: none;
+  font-family: "Yu Gothic UI", "Hiragino Sans", sans-serif;
+  color: #fff;
+  text-align: center;
+  white-space: pre-wrap;
+  word-break: break-word;
+  box-sizing: border-box;
+}
+.sub-overlay span { display: block; }

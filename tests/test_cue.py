@@ -262,18 +262,21 @@ def _mimic(text: str, t0: float = 0.0, per: float = 0.12) -> list[Word]:
 
 
 def test_next_cue_start_is_never_delayed() -> None:
-    """短い発話が連続しても, 2枚目の開始を後ろへずらさない。
+    """どの分割になっても, 各キューの開始はその最初の語の開始と一致する。
 
     以前は min_duration で1枚目を伸ばし, そのぶん2枚目を遅らせていた（遅出し）。
+    結合方針が変わってもこの不変条件は崩してはいけない。
     """
     words = _mimic("はい。") + _mimic("そうですね、たしかにそうだと思います。", 0.48)
-    opts = CueOptions(
-        min_duration=2.0, tail=0.4, max_cue_width=12, max_line_width=12
-    )
-    cues = build_cues(words, opts)
-    assert len(cues) >= 2
-    # 2枚目は発話開始 0.48 秒から表示される（遅れゼロ）
-    assert cues[1].start == pytest.approx(0.48, abs=0.02)
+    cues = build_cues(words, CueOptions(min_duration=2.0, tail=0.4))
+    assert cues
+    pos = 0
+    for cue in cues:
+        assert cue.start == pytest.approx(words[pos].start, abs=0.02), (
+            f"キューの開始が発話より遅れています: {cue.text!r}"
+        )
+        pos += len(cue.text)
+    assert pos == len(words)
 
 
 def test_short_consecutive_utterances_are_merged() -> None:
@@ -309,3 +312,18 @@ def test_max_duration_includes_tail() -> None:
     opts = CueOptions(max_duration=3.0, tail=0.5, max_cue_width=10, max_line_width=10)
     cues = build_cues(words, opts)
     assert all(c.duration <= 3.0 + 1e-6 for c in cues)
+
+
+def test_trailing_fragment_is_merged_into_previous_cue() -> None:
+    """幅上限の目安を少し超えても, 末尾の短い断片は前の字幕に吸収する。
+
+    「...完成」/「します。」 のような分割は読みにくい。
+    行数×行幅に収まるなら結合する。
+    """
+    text = "すると、音声認識が始まり、数秒でSRTファイルが完成します。"
+    words = mimic(text, 0.0)
+    opts = CueOptions(max_line_width=16, max_lines=2, max_cue_width=28)
+    cues = build_cues(words, opts)
+    assert len(cues) == 1, [c.text for c in cues]
+    assert cues[0].text.endswith("完成します。")
+    assert len(cues[0].lines) <= 2

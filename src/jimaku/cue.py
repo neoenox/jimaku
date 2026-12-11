@@ -312,6 +312,16 @@ def _group_width(group: list[_Piece]) -> float:
     return sum(p.width for p in group)
 
 
+def merge_capacity(opts: CueOptions) -> float:
+    """結合してよい上限幅。
+
+    ``max_cue_width`` は目安で, 実際に表示できるのは
+    ``max_line_width × max_lines`` まで。断片字幕を作るくらいなら
+    その範囲で結合したほうが読みやすい。
+    """
+    return max(opts.max_cue_width, opts.max_line_width * opts.max_lines)
+
+
 def _repair_fragments(
     groups: list[list[_Piece]], sentence: list[Word], opts: CueOptions
 ) -> list[list[_Piece]]:
@@ -319,8 +329,10 @@ def _repair_fragments(
     if len(groups) < 2:
         return groups
 
+    capacity = merge_capacity(opts)
+
     def fits(a: list[_Piece], b: list[_Piece]) -> bool:
-        if _group_width(a) + _group_width(b) > opts.max_cue_width:
+        if _group_width(a) + _group_width(b) > capacity:
             return False
         span = sentence[b[-1].word_to].end - sentence[a[0].word_from].start
         return span <= opts.max_duration
@@ -388,7 +400,7 @@ def _merge_too_fast(cues: list[Cue], opts: CueOptions) -> list[Cue]:
                 if (
                     short_prev
                     and crowded
-                    and prev.width + cue.width <= opts.max_cue_width
+                    and prev.width + cue.width <= merge_capacity(opts)
                     and span <= opts.max_duration
                 ):
                     out[-1] = Cue(
@@ -482,9 +494,11 @@ def _merge_fragment_cues(cues: list[Cue], opts: CueOptions) -> list[Cue]:
     if len(cues) < 2:
         return cues
 
+    capacity = merge_capacity(opts)
+
     def can_merge(a: Cue, b: Cue, max_gap: float = 0.35) -> bool:
         return (
-            a.width + b.width <= opts.max_cue_width
+            a.width + b.width <= capacity
             and b.start - a.end <= max_gap
             and max(a.end, b.end) - a.start <= opts.max_duration
         )

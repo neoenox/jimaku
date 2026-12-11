@@ -16,6 +16,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 from .cue import Cue
+from .fonts import DEFAULT_FONT_EM_RATIO, font_em_ratio, resolve_font
 
 # --- 時刻フォーマット -----------------------------------------------------
 
@@ -94,13 +95,12 @@ ALIGNMENT_POSITION = {v: k for k, v in POSITION_ALIGNMENT.items()}
 #: outline / shadow の基準動画高さ (この高さの px として指定する)
 REFERENCE_HEIGHT = 1080
 
-#: libass の ``Fontsize`` と実際の全角送りの比。
+#: libass の ``Fontsize`` と実際の全角送りの比 (既定フォントでの値)。
 #:
 #: ASS の Fontsize はフォントの ascent+descent を 1 とするため, 全角1文字の
-#: 送りは Fontsize より小さくなる。Yu Gothic UI / 1280x720 / 全角「あ」の
-#: 実測で **0.616**。プレビューの CSS フォントサイズはこの係数を掛けて
-#: 実際の見た目に合わせる (焼き込み側は変えない)。
-FONT_EM_RATIO = 0.616
+#: 送りは Fontsize より小さくなる。係数はフォント依存なので実体は
+#: :mod:`jimaku.fonts` の表にあり, ここは既定値の別名。
+FONT_EM_RATIO = DEFAULT_FONT_EM_RATIO
 
 
 def parse_color(value: str) -> tuple[int, int, int, int]:
@@ -211,6 +211,8 @@ class SubtitleStyle:
         """動画サイズに対する実際の描画値を返す (ASS とプレビューの共通元)。"""
         scale = height / REFERENCE_HEIGHT
         font_size = self.font_size(height)
+        # 実際に使われるフォント (差し替え後) で校正係数を選ぶ
+        ratio = font_em_ratio(resolve_font(self.font))
         outline = round(self.outline * scale, 3)
         if self.border_style == 3:
             # BOX は Outline が「箱の余白」になる。0 だと箱が出ないため下限を設ける。
@@ -218,7 +220,7 @@ class SubtitleStyle:
         return StyleLayout(
             font=self.font,
             font_size=font_size,
-            em_size=round(font_size * FONT_EM_RATIO, 2),
+            em_size=round(font_size * ratio, 2),
             bold=self.bold,
             primary=normalize_color(self.primary),
             outline_color=normalize_color(self.outline_color),
@@ -259,7 +261,11 @@ class SubtitleStyle:
             "font": self.font,
             # 画面に見える文字サイズ (1080p 換算)。ASS の Fontsize とは
             # FONT_EM_RATIO の分だけ違うため, ここでは実寸を返す。
-            "fontSizePx": round(self.size_ratio * REFERENCE_HEIGHT * FONT_EM_RATIO),
+            "fontSizePx": round(
+                self.size_ratio
+                * REFERENCE_HEIGHT
+                * font_em_ratio(resolve_font(self.font))
+            ),
             "bold": self.bold,
             "primary": normalize_color(self.primary),
             "outlineColor": normalize_color(self.outline_color),

@@ -22,6 +22,7 @@ import pytest
 
 from jimaku.burn import burn_in, has_japanese_font
 from jimaku.cue import Cue
+from jimaku.fonts import font_em_ratio, resolve_font
 from jimaku.subtitle import (
     FONT_EM_RATIO,
     REFERENCE_HEIGHT,
@@ -351,9 +352,15 @@ def test_burn_box_style_draws_background_box(
 
 
 def test_layout_em_size_uses_calibration() -> None:
-    """プレビュー用の実寸は Fontsize × 校正係数であること。"""
-    lay = style_from_preset("standard").layout(1920, 1080)
-    assert lay.em_size == pytest.approx(lay.font_size * FONT_EM_RATIO, abs=0.01)
+    """プレビュー用の実寸は Fontsize × 校正係数であること。
+
+    係数はフォント依存なので「実際に使われるフォント」の値で比較する
+    (Windows は Yu Gothic UI, Linux は Noto Sans CJK JP になる)。
+    """
+    style = style_from_preset("standard")
+    lay = style.layout(1920, 1080)
+    ratio = font_em_ratio(resolve_font(style.font))
+    assert lay.em_size == pytest.approx(lay.font_size * ratio, abs=0.01)
 
 
 def test_box_style_paints_with_outline_colour() -> None:
@@ -409,4 +416,5 @@ def test_rendered_glyph_size_matches_calibration(
         return int(xs.max() - xs.min() + 1)
 
     advance = (bbox_width("あ" * 8) - bbox_width("あ" * 2)) / 6
-    assert advance == pytest.approx(lay.font_size * FONT_EM_RATIO, rel=0.08)
+    ratio = font_em_ratio(resolve_font(style.font))
+    assert advance == pytest.approx(lay.font_size * ratio, rel=0.08)

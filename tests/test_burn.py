@@ -27,7 +27,7 @@ def fake_fonts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     d = tmp_path / "Fonts"
     d.mkdir()
     (d / "meiryo.ttc").write_bytes(b"\0")
-    monkeypatch.setattr("jimaku.burn.WINDOWS_FONT_DIR", d)
+    monkeypatch.setattr("jimaku.fonts.WINDOWS_FONT_DIR", d)
     return d
 
 
@@ -52,9 +52,9 @@ def test_resolve_font_without_font_dir_keeps_request(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """フォントの所在が分からない環境では, 要求名を変えず libass に任せる。"""
-    monkeypatch.setattr("jimaku.burn.WINDOWS_FONT_DIR", tmp_path / "nonexistent")
+    monkeypatch.setattr("jimaku.fonts.WINDOWS_FONT_DIR", tmp_path / "nonexistent")
     # fontconfig も無い状況を作る (Linux では Noto が見つかってしまうため)
-    monkeypatch.setattr("jimaku.burn.fontconfig_families", lambda: set())
+    monkeypatch.setattr("jimaku.fonts.fontconfig_families", lambda: set())
     assert resolve_font("Yu Gothic UI") == "Yu Gothic UI"
 
 
@@ -63,7 +63,7 @@ def test_resolve_font_no_japanese_font(
 ) -> None:
     empty = tmp_path / "Fonts"
     empty.mkdir()
-    monkeypatch.setattr("jimaku.burn.WINDOWS_FONT_DIR", empty)
+    monkeypatch.setattr("jimaku.fonts.WINDOWS_FONT_DIR", empty)
     assert resolve_font("Yu Gothic UI") == GENERIC_FALLBACK
 
 
@@ -134,41 +134,41 @@ def test_windows_font_dir_is_a_path() -> None:
 def test_fontconfig_families_without_fc_list(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import jimaku.burn as burn_mod
+    import jimaku.fonts as fonts_mod
 
-    monkeypatch.setattr(burn_mod.shutil, "which", lambda name: None)
-    assert burn_mod.fontconfig_families() == set()
+    monkeypatch.setattr(fonts_mod.shutil, "which", lambda name: None)
+    assert fonts_mod.fontconfig_families() == set()
 
 
 def test_resolve_font_uses_fontconfig(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import jimaku.burn as burn_mod
+    import jimaku.fonts as fonts_mod
 
-    monkeypatch.setattr(burn_mod, "WINDOWS_FONT_DIR", tmp_path / "none")
+    monkeypatch.setattr(fonts_mod, "WINDOWS_FONT_DIR", tmp_path / "none")
     monkeypatch.setattr(
-        burn_mod, "fontconfig_families", lambda: {"DejaVu Sans", "Noto Sans CJK JP"}
+        fonts_mod, "fontconfig_families", lambda: {"DejaVu Sans", "Noto Sans CJK JP"}
     )
-    assert burn_mod.resolve_font("Yu Gothic UI") == "Noto Sans CJK JP"
+    assert fonts_mod.resolve_font("Yu Gothic UI") == "Noto Sans CJK JP"
 
 
 def test_resolve_font_keeps_available_fontconfig_family(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import jimaku.burn as burn_mod
+    import jimaku.fonts as fonts_mod
 
-    monkeypatch.setattr(burn_mod, "WINDOWS_FONT_DIR", tmp_path / "none")
+    monkeypatch.setattr(fonts_mod, "WINDOWS_FONT_DIR", tmp_path / "none")
     monkeypatch.setattr(
-        burn_mod, "fontconfig_families", lambda: {"BIZ UDPGothic", "Noto Sans CJK JP"}
+        fonts_mod, "fontconfig_families", lambda: {"BIZ UDPGothic", "Noto Sans CJK JP"}
     )
-    assert burn_mod.resolve_font("BIZ UDPGothic") == "BIZ UDPGothic"
+    assert fonts_mod.resolve_font("BIZ UDPGothic") == "BIZ UDPGothic"
 
 
 def test_has_japanese_font_is_false_with_nothing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import jimaku.burn as burn_mod
+    import jimaku.fonts as fonts_mod
 
-    monkeypatch.setattr(burn_mod, "WINDOWS_FONT_DIR", tmp_path / "none")
-    monkeypatch.setattr(burn_mod, "fontconfig_families", lambda: set())
-    assert burn_mod.has_japanese_font() is False
+    monkeypatch.setattr(fonts_mod, "WINDOWS_FONT_DIR", tmp_path / "none")
+    monkeypatch.setattr(fonts_mod, "fontconfig_families", lambda: set())
+    assert fonts_mod.has_japanese_font() is False

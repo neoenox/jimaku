@@ -24,7 +24,6 @@ from jimaku.burn import burn_in, has_japanese_font
 from jimaku.cue import Cue
 from jimaku.fonts import font_em_ratio, resolve_font
 from jimaku.subtitle import (
-    FONT_EM_RATIO,
     REFERENCE_HEIGHT,
     SubtitleStyle,
     style_from_preset,
@@ -83,7 +82,8 @@ def test_preview_scale_formula() -> None:
     lay = style.layout(1920, 1080)
     # 1080p 動画を 540px の高さで表示 → 0.5 倍
     scale = 540 / 1080
-    assert lay.em_size * scale == pytest.approx(lay.font_size * FONT_EM_RATIO * 0.5, abs=0.01)
+    ratio = font_em_ratio(resolve_font(style.font))
+    assert lay.em_size * scale == pytest.approx(lay.font_size * ratio * 0.5, abs=0.01)
     assert lay.margin_v * scale == pytest.approx(24.5)
     assert lay.outline * scale == pytest.approx(1.3)
 
@@ -138,7 +138,8 @@ def test_style_dict_roundtrip() -> None:
     style = SubtitleStyle(size_ratio=0.05, outline=3.0, shadow=1.5, margin_v_ratio=0.08)
     data = style.to_dict()
     # fontSizePx は実寸 (em) なので ASS の Fontsize より小さい
-    assert data["fontSizePx"] == round(0.05 * REFERENCE_HEIGHT * FONT_EM_RATIO)
+    ratio = font_em_ratio(resolve_font(style.font))
+    assert data["fontSizePx"] == round(0.05 * REFERENCE_HEIGHT * ratio)
     assert data["outlinePx"] == pytest.approx(3.0)
     assert data["marginPx"] == round(0.08 * REFERENCE_HEIGHT)
 

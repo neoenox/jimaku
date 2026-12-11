@@ -11,12 +11,8 @@ from dataclasses import replace
 from typing import Any
 
 from ..errors import BadRequest
-from ..subtitle import (
-    FONT_EM_RATIO,
-    REFERENCE_HEIGHT,
-    SubtitleStyle,
-    style_from_preset,
-)
+from ..fonts import font_em_ratio, resolve_font
+from ..subtitle import REFERENCE_HEIGHT, SubtitleStyle, style_from_preset
 
 _TRUE = {"true", "1", "yes", "on"}
 _FALSE = {"false", "0", "no", "off"}
@@ -58,11 +54,14 @@ class StyleService:
         try:
             if data.get("font"):
                 changes["font"] = str(data["font"])
+            # 文字サイズの換算は「実際に使われるフォント」の係数で行う。
+            # 出力側 (layout / to_dict) と同じ係数でないと往復で値がずれる。
+            ratio = font_em_ratio(resolve_font(changes.get("font", base.font)))
             if data.get("fontSizePx") is not None:
                 # UI の値は「画面に見える文字サイズ」。ASS の Fontsize は
                 # フォントの ascent+descent 基準なので, 校正係数で割り戻す。
                 changes["size_ratio"] = (
-                    float(data["fontSizePx"]) / FONT_EM_RATIO / REFERENCE_HEIGHT
+                    float(data["fontSizePx"]) / ratio / REFERENCE_HEIGHT
                 )
             if data.get("outlinePx") is not None:
                 changes["outline"] = float(data["outlinePx"])

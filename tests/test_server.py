@@ -11,10 +11,10 @@ from fastapi.testclient import TestClient
 from httpx import Response
 
 import jimaku.jobs.runner as runner_mod
+from jimaku.fonts import font_em_ratio, resolve_font
 from jimaku.jobs import JobStore, QueueFull
 from jimaku.pipeline import RunOptions
 from jimaku.server import create_app
-from jimaku.subtitle import FONT_EM_RATIO
 
 from .conftest import fake_run_result
 
@@ -369,7 +369,8 @@ def test_upload_accepts_style_json(client: TestClient, sample_mp4: Path) -> None
 
     lay = job["layout"]
     # fontSizePx は「見える文字サイズ」。ASS の Fontsize は校正係数で割り戻す
-    assert lay["fontSize"] == round(360 * 72 / FONT_EM_RATIO / 1080)
+    ratio = font_em_ratio(resolve_font(job["style"]["font"]))
+    assert lay["fontSize"] == round(360 * 72 / ratio / 1080)
     assert lay["emSize"] == pytest.approx(72 * 360 / 1080, abs=0.5)
     assert lay["alignment"] == 8  # top
 

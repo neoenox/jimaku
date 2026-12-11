@@ -137,7 +137,12 @@ def test_fontconfig_families_without_fc_list(
     import jimaku.fonts as fonts_mod
 
     monkeypatch.setattr(fonts_mod.shutil, "which", lambda name: None)
-    assert fonts_mod.fontconfig_families() == set()
+    # lru_cache されているので, パッチ後に消してから呼ぶ
+    fonts_mod.fontconfig_families.cache_clear()
+    try:
+        assert fonts_mod.fontconfig_families() == set()
+    finally:
+        fonts_mod.fontconfig_families.cache_clear()
 
 
 def test_resolve_font_uses_fontconfig(

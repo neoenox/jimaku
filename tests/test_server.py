@@ -10,8 +10,10 @@ import pytest
 from fastapi.testclient import TestClient
 from httpx import Response
 
-import jimaku.server as server_mod
-from jimaku.server import JobStore, QueueFull, create_app
+import jimaku.jobs.runner as runner_mod
+from jimaku.jobs import JobStore, QueueFull
+from jimaku.pipeline import RunOptions
+from jimaku.server import create_app
 
 from .conftest import fake_run_result
 
@@ -29,7 +31,7 @@ def outdir(tmp_path: Path) -> Path:
 def client(outdir: Path, monkeypatch: pytest.MonkeyPatch) -> TestClient:
     """run_video を差し替えたクライアント (認証あり)。"""
     monkeypatch.setattr(
-        server_mod,
+        runner_mod,
         "run_video",
         lambda source, opts, progress=None: fake_run_result(
             source, (opts.formats if opts else ["srt"])
@@ -43,7 +45,7 @@ def client(outdir: Path, monkeypatch: pytest.MonkeyPatch) -> TestClient:
 def open_client(outdir: Path, monkeypatch: pytest.MonkeyPatch) -> TestClient:
     """トークン無し (ループバック想定) のクライアント。"""
     monkeypatch.setattr(
-        server_mod,
+        runner_mod,
         "run_video",
         lambda source, opts, progress=None: fake_run_result(
             source, (opts.formats if opts else ["srt"])
@@ -152,7 +154,7 @@ def test_upload_rejects_bad_content_length(
 
 def test_queue_full_returns_429(outdir: Path, monkeypatch: pytest.MonkeyPatch, sample_mp4: Path) -> None:
     monkeypatch.setattr(
-        server_mod, "run_video", lambda *a, **k: fake_run_result(sample_mp4, ["srt"])
+        runner_mod, "run_video", lambda *a, **k: fake_run_result(sample_mp4, ["srt"])
     )
     app = create_app(outdir=outdir, extra_hosts=HOSTS, max_queue=0)
     c = TestClient(app)
@@ -290,10 +292,10 @@ def test_jobstore_submit_rejects_when_full(tmp_path: Path, monkeypatch: pytest.M
     src.write_bytes(b"x")
 
     job1 = store.create("1.mp4")
-    store.submit(job1, server_mod.RunOptions(), src)
+    store.submit(job1, RunOptions(), src)
     job2 = store.create("2.mp4")
     with pytest.raises(QueueFull):
-        store.submit(job2, server_mod.RunOptions(), src)
+        store.submit(job2, RunOptions(), src)
 
 
 def test_download_rejects_unknown_key(client: TestClient, sample_mp4: Path) -> None:
@@ -442,7 +444,7 @@ def test_reburn_uses_current_style(
         out.write_bytes(b"fake")
         return out
 
-    monkeypatch.setattr(server_mod, "reburn_video", fake_reburn)
+    monkeypatch.setattr(runner_mod, "reburn_video", fake_reburn)
 
     r = client.post(f"/api/jobs/{job_id}/reburn", headers=auth())
     assert r.status_code == 202, r.text

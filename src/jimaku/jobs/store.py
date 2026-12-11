@@ -1,0 +1,248 @@
+"""ジョブのキューと保管。
+
+GPU を使う処理は1本ずつ。件数・保持期間に上限を設け, 古いジョブは
+メタデータと生成物ごと削除する。実行そのものは :class:`.runner.JobRunner`
+に任せ, ここは状態遷移と排他に集中する。
+"""
+
+from __future__ import annotations
+
+import contextlib
+import logging
+import shutil
+import threading
+import time
+import uuid
+from collections import deque
+from collections.abc import Callable
+from pathlib import Path
+
+from ..pipeline import CancelledError, RunOptions
+from .model import (
+    CANCELLED,
+    DONE,
+    ERROR,
+    QUEUED,
+    RUNNING,
+    Job,
+    QueueFull,
+)
+from .runner import JobRunner
+
+logger = logging.getLogger(__name__)
+
+ProgressCB = Callable[[float, str], None]
+
+DEFAULT_MAX_QUEUE = 8
+DEFAULT_KEEP_JOBS = 20
+DEFAULT_TTL_HOURS = 24.0
+
+
+class JobStore:
+    def __init__(
+        self,
+        root: Path,
+        *,
+        max_queue: int = DEFAULT_MAX_QUEUE,
+        keep_jobs: int = DEFAULT_KEEP_JOBS,
+        ttl_seconds: float = DEFAULT_TTL_HOURS * 3600,
+        runner: JobRunner | None = None,
+    ) -> None:
+        self.root = root
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.max_queue = max_queue
+        self.keep_jobs = keep_jobs
+        self.ttl_seconds = ttl_seconds
+        self.runner = runner or JobRunner()
+        self._jobs: dict[str, Job] = {}
+        self._order: deque[str] = deque()
+        self._lock = threading.Lock()
+        self._worker: threading.Thread | None = None
+        self._queue: deque[tuple[str, RunOptions, Path, str]] = deque()
+        self._wake = threading.Event()
+        self._cleanup_orphans()
+
+    # -- 後始末 --------------------------------------------------------
+
+    def _cleanup_orphans(self) -> None:
+        """前回起動時の残骸 (どのジョブにも属さないディレクトリ) を消す。"""
+        now = time.time()
+        for path in self.root.iterdir():
+            if not path.is_dir() or path.name in self._jobs:
+                continue
+            try:
+                age = now - path.stat().st_mtime
+                if age > self.ttl_seconds:
+                    shutil.rmtree(path)
+                    logger.info("古い作業ディレクトリを削除しました: %s", path.name)
+            except OSError:
+                logger.debug("残骸を削除できませんでした: %s", path)
+
+    def remove_dir(self, path: Path) -> None:
+        try:
+            shutil.rmtree(path)
+        except OSError:
+            logger.warning("作業ディレクトリを削除できませんでした: %s", path)
+
+    def prune(self) -> None:
+        """完了済みジョブを件数と経過時間で間引く。実行中は絶対に消さない。"""
+        now = time.time()
+        with self._lock:
+            finished = [self._jobs[i] for i in self._order if i in self._jobs]
+            finished = [j for j in finished if j.finished]
+            # 古い順 (= _order の先頭側) から落とす
+            expired = [j for j in finished if now - j.updated > self.ttl_seconds]
+            excess = finished[: max(0, len(finished) - self.keep_jobs)]
+            victims = {j.id: j for j in [*expired, *excess]}
+            for job_id in list(victims):
+                self._jobs.pop(job_id, None)
+                with contextlib.suppress(ValueError):
+                    self._order.remove(job_id)
+        for job in victims.values():
+            self.remove_dir(job.workdir)
+            logger.info("古いジョブを削除しました: %s (%s)", job.id, job.filename)
+
+    # -- 投入 ----------------------------------------------------------
+
+    def queue_size(self) -> int:
+        with self._lock:
+            return len(self._queue)
+
+    def create(self, filename: str) -> Job:
+        job_id = uuid.uuid4().hex[:12]
+        workdir = self.root / job_id
+        workdir.mkdir(parents=True, exist_ok=True)
+        job = Job(id=job_id, filename=filename, workdir=workdir)
+        with self._lock:
+            self._jobs[job_id] = job
+            self._order.append(job_id)
+        return job
+
+    def get(self, job_id: str) -> Job | None:
+        return self._jobs.get(job_id)
+
+    def drop(self, job_id: str, *, remove_files: bool = True) -> None:
+        """ジョブを登録から外す。既定で作業ディレクトリも削除する。"""
+        with self._lock:
+            job = self._jobs.pop(job_id, None)
+            if job is not None:
+                with contextlib.suppress(ValueError):
+                    self._order.remove(job_id)
+        if job is not None and remove_files:
+            self.remove_dir(job.workdir)
+
+    def list(self) -> list[Job]:
+        with self._lock:
+            return [self._jobs[i] for i in reversed(self._order) if i in self._jobs]
+
+    def submit(
+        self, job: Job, opts: RunOptions, source: Path, mode: str = "full"
+    ) -> None:
+        with self._lock:
+            if len(self._queue) >= self.max_queue:
+                raise QueueFull(
+                    f"待機中のジョブが上限 ({self.max_queue}) に達しています。"
+                )
+            job.status = QUEUED
+            job.message = "順番待ち"
+            job.error = None
+            job.created = job.updated = time.time()
+            job.options = opts
+            job.source = source
+            job.mode = mode
+            job.cancel = threading.Event()
+            opts.cancel_event = job.cancel
+            self._queue.append((job.id, opts, source, mode))
+        self._ensure_worker()
+        self._wake.set()
+
+    def cancel(self, job_id: str) -> bool:
+        job = self.get(job_id)
+        if job is None or job.finished:
+            return False
+        job.cancel.set()
+        with self._lock:
+            for i, (qid, _, _, _) in enumerate(self._queue):
+                if qid == job_id:
+                    del self._queue[i]
+                    job.status = CANCELLED
+                    job.message = "中止しました"
+                    job.updated = time.time()
+                    return True
+        job.message = "中断中…"
+        return True
+
+    def retry(self, job_id: str) -> Job:
+        job = self.get(job_id)
+        if job is None:
+            raise KeyError(job_id)
+        if job.options is None or job.source is None or not job.source.is_file():
+            raise RuntimeError("元のファイルが残っていないため再実行できません")
+        # 生成物だけ消して作り直す (アップロード済みの元ファイルは残す)
+        for key, path in job.paths.items():
+            if key == "source":
+                continue
+            with contextlib.suppress(OSError):
+                path.unlink(missing_ok=True)
+        job.paths = {}
+        job.files = {}
+        job.cues = []
+        job.stats = {}
+        self.submit(job, job.options, job.source, mode=job.mode)
+        return job
+
+    # -- 実行 ----------------------------------------------------------
+
+    def _ensure_worker(self) -> None:
+        with self._lock:
+            if self._worker and self._worker.is_alive():
+                return
+            self._worker = threading.Thread(
+                target=self._loop, name="jimaku-worker", daemon=True
+            )
+            self._worker.start()
+
+    def _loop(self) -> None:
+        while True:
+            with self._lock:
+                item = self._queue.popleft() if self._queue else None
+            if item is None:
+                self._wake.wait(timeout=1.0)
+                self._wake.clear()
+                continue
+            job_id, opts, source, mode = item
+            job = self._jobs.get(job_id)
+            if job is None:
+                continue
+            self._run(job, opts, source, mode)
+
+    def _run(self, job: Job, opts: RunOptions, source: Path, mode: str = "full") -> None:
+        """状態遷移と例外の隔離。実際の処理は runner に任せる。"""
+        job.status = RUNNING
+        job.message = "開始"
+        job.updated = time.time()
+
+        def progress(frac: float, msg: str) -> None:
+            job.progress = max(0.0, min(1.0, frac))
+            job.message = msg
+            job.updated = time.time()
+
+        try:
+            self.runner.run(job, opts, source, mode, progress)
+        except CancelledError:
+            job.status = CANCELLED
+            job.message = "中止しました"
+            job.updated = time.time()
+        except Exception as exc:  # ジョブ単位で失敗を隔離する
+            logger.exception("ジョブ %s が失敗しました", job.id)
+            job.status = ERROR
+            job.error = str(exc)
+            job.message = "失敗"
+            job.updated = time.time()
+        else:
+            job.updated = time.time()
+        finally:
+            self.prune()
+
+
+__all__ = ["DONE", "JobStore", "QueueFull"]

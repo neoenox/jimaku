@@ -17,6 +17,17 @@ from pathlib import Path
 
 from .audio import _which
 from .cue import Cue
+
+# フォントの検出・選択は jimaku.fonts に集約。ここでは名前を再輸出して
+# 既存の import 経路 (jimaku.burn.resolve_font など) を保つ。
+from .fonts import (  # noqa: F401
+    GENERIC_FALLBACK,
+    WINDOWS_FONT_DIR,
+    fontconfig_families,
+    has_japanese_font,
+    installed_fonts,
+    resolve_font,
+)
 from .subtitle import SubtitleStyle, to_ass, write_subtitle
 
 logger = logging.getLogger(__name__)
@@ -33,18 +44,6 @@ class BurnOptions:
     #: 焼き込みの制限時間 (秒)。None なら制限なし。
     #: ハングした ffmpeg がワーカーを占有し続けるのを防ぐために使う。
     timeout: float | None = None
-
-
-# フォントの検出・選択は jimaku.fonts に集約。ここでは名前を再輸出して
-# 既存の import 経路 (jimaku.burn.resolve_font など) を保つ。
-from .fonts import (  # noqa: F401
-    GENERIC_FALLBACK,
-    WINDOWS_FONT_DIR,
-    fontconfig_families,
-    has_japanese_font,
-    installed_fonts,
-    resolve_font,
-)
 
 
 def _run(cmd: list[str], *, cwd: Path | None = None) -> subprocess.CompletedProcess[bytes]:

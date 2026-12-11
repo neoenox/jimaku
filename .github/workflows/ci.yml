@@ -10,6 +10,11 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  # Windows ランナーの既定コードページでは日本語の出力が UnicodeEncodeError になる
+  PYTHONUTF8: "1"
+  PYTHONIOENCODING: "utf-8"
+
 jobs:
   test:
     name: ${{ matrix.os }} / python ${{ matrix.python }}
@@ -22,6 +27,9 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          # 認証情報を .git/config に残さない (テストで使わないため)
+          persist-credentials: false
 
       - name: uv をセットアップ
         uses: astral-sh/setup-uv@v5

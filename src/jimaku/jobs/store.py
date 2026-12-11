@@ -178,16 +178,25 @@ class JobStore:
             raise KeyError(job_id)
         if job.options is None or job.source is None or not job.source.is_file():
             raise RuntimeError("元のファイルが残っていないため再実行できません")
-        # 生成物だけ消して作り直す (アップロード済みの元ファイルは残す)
-        for key, path in job.paths.items():
-            if key == "source":
-                continue
-            with contextlib.suppress(OSError):
-                path.unlink(missing_ok=True)
-        job.paths = {}
-        job.files = {}
-        job.cues = []
-        job.stats = {}
+        if job.mode == "burn":
+            # 焼き直しのやり直し: 字幕と寸法は残したまま, 動画だけ作り直す
+            stale = job.paths.pop("hardsub", None)
+            if stale is not None:
+                with contextlib.suppress(OSError):
+                    stale.unlink(missing_ok=True)
+            job.stats.pop("hardsub_stale", None)
+            job.files = job.file_urls()
+        else:
+            # 生成物だけ消して作り直す (アップロード済みの元ファイルは残す)
+            for key, path in job.paths.items():
+                if key == "source":
+                    continue
+                with contextlib.suppress(OSError):
+                    path.unlink(missing_ok=True)
+            job.paths = {}
+            job.files = {}
+            job.cues = []
+            job.stats = {}
         self.submit(job, job.options, job.source, mode=job.mode)
         return job
 

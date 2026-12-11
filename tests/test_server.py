@@ -494,3 +494,35 @@ def test_patch_style_null_means_unchanged(client: TestClient, sample_mp4: Path) 
     after = r.json()["style"]
     assert after["outlinePx"] == before["outlinePx"]
     assert after["fontSizePx"] == 64
+
+
+def test_retry_after_reburn_keeps_cues(
+    client: TestClient, sample_mp4: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """焼き直しの再試行でも字幕を失わないこと (以前は必ず失敗していた)。"""
+    job_id = upload(client, sample_mp4).json()["id"]
+    wait_done(client, job_id)
+    client.patch(
+        f"/api/jobs/{job_id}/cues",
+        json={"cues": [{"start": 0.0, "end": 1.0, "lines": ["残ってほしい"]}]},
+        headers=auth(),
+    )
+
+    def fake_reburn(source, cues, *, out, **kw):
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(b"fake")
+        return out
+
+    monkeypatch.setattr(runner_mod, "reburn_video", fake_reburn)
+
+    assert client.post(f"/api/jobs/{job_id}/reburn", headers=auth()).status_code == 202
+    job = wait_done(client, job_id)
+    assert job["mode"] == "burn"
+    assert job["stats"]["hardsub_stale"] is False
+
+    # 焼き直しをもう一度やり直す
+    assert client.post(f"/api/jobs/{job_id}/retry", headers=auth()).status_code == 202
+    job = wait_done(client, job_id)
+    assert job["status"] == "done", job.get("error")
+    assert job["cues"][0]["lines"] == ["残ってほしい"]
+    assert "hardsub" in job["files"]

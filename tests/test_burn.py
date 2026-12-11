@@ -51,8 +51,10 @@ def test_resolve_font_falls_back_when_missing(fake_fonts: Path) -> None:
 def test_resolve_font_without_font_dir_keeps_request(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Windows 以外では fontconfig に任せるので名前を変えない。"""
+    """フォントの所在が分からない環境では, 要求名を変えず libass に任せる。"""
     monkeypatch.setattr("jimaku.burn.WINDOWS_FONT_DIR", tmp_path / "nonexistent")
+    # fontconfig も無い状況を作る (Linux では Noto が見つかってしまうため)
+    monkeypatch.setattr("jimaku.burn.fontconfig_families", lambda: set())
     assert resolve_font("Yu Gothic UI") == "Yu Gothic UI"
 
 

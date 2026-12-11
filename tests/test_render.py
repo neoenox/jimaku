@@ -23,6 +23,7 @@ import pytest
 from jimaku.burn import burn_in, has_japanese_font
 from jimaku.cue import Cue
 from jimaku.subtitle import (
+    FONT_EM_RATIO,
     REFERENCE_HEIGHT,
     SubtitleStyle,
     style_from_preset,
@@ -74,12 +75,14 @@ def test_preview_scale_formula() -> None:
     """プレビューは layout に比率を掛けるだけ, という約束を固定する。
 
     JS 側の ``表示px = 動画px * (ステージ上の動画高さ / 動画の高さ)`` と同じ計算。
+    文字サイズは ASS の Fontsize ではなく **実寸 (emSize)** を使う
+    (libass は Fontsize を ascent+descent として解釈するため)。
     """
     style = style_from_preset("standard")
     lay = style.layout(1920, 1080)
     # 1080p 動画を 540px の高さで表示 → 0.5 倍
     scale = 540 / 1080
-    assert lay.font_size * scale == pytest.approx(28.0)
+    assert lay.em_size * scale == pytest.approx(lay.font_size * FONT_EM_RATIO * 0.5, abs=0.01)
     assert lay.margin_v * scale == pytest.approx(24.5)
     assert lay.outline * scale == pytest.approx(1.3)
 
@@ -88,7 +91,7 @@ def test_layout_contract_for_ui() -> None:
     """UI が依存するキーが揃っていること (改名でプレビューが壊れるのを防ぐ)。"""
     lay = style_from_preset("standard").layout(1920, 1080).to_dict()
     for key in (
-        "font", "fontSize", "bold", "primary", "outlineColor", "backColor",
+        "font", "fontSize", "emSize", "bold", "primary", "outlineColor", "backColor",
         "outline", "shadow", "alignment", "position", "marginV", "marginLR",
         "borderStyle",
     ):
@@ -133,7 +136,8 @@ def test_style_dict_roundtrip() -> None:
     """to_dict の px 表現から元の比率に戻せること。"""
     style = SubtitleStyle(size_ratio=0.05, outline=3.0, shadow=1.5, margin_v_ratio=0.08)
     data = style.to_dict()
-    assert data["fontSizePx"] == round(0.05 * REFERENCE_HEIGHT)
+    # fontSizePx は実寸 (em) なので ASS の Fontsize より小さい
+    assert data["fontSizePx"] == round(0.05 * REFERENCE_HEIGHT * FONT_EM_RATIO)
     assert data["outlinePx"] == pytest.approx(3.0)
     assert data["marginPx"] == round(0.08 * REFERENCE_HEIGHT)
 
@@ -306,3 +310,103 @@ def test_burn_rejects_unknown_output_and_cleans_up(tmp_path: Path) -> None:
             height=BLACK_MP4_H,
         )
     assert not out.exists()
+
+
+@requires_ffmpeg
+@requires_render
+def test_burn_box_style_draws_background_box(
+    tmp_path: Path, black_video: Path
+) -> None:
+    """BOX スタイル (border_style=3) は文字の背後に背景色を敷く。
+
+    半透明の緑を背景に, 赤い文字を描いて両方が出ることを確かめる。
+    """
+    style = SubtitleStyle(
+        position="bottom",
+        primary="#ff0000",
+        back_color="#00ff0080",  # 半透明の緑 (BOX の色)
+        border_style=3,
+        outline=4.0,  # BOX の余白
+        shadow=0.0,
+    )
+    frame = grab_frame(burn_with_style(tmp_path, black_video, style))
+    r = frame[:, :, 0].astype(int)
+    g = frame[:, :, 1].astype(int)
+    b = frame[:, :, 2].astype(int)
+
+    red_mask = (r > 150) & (g < 80) & (b < 80)
+    box_mask = (g > 60) & (r < 60) & (b < 60)
+
+    assert red_mask.sum() > 0, "文字が描画されていません"
+    assert box_mask.sum() > 0, "BOX の背景が描画されていません"
+    assert box_mask.sum() > red_mask.sum(), "背景が文字より小さいのは不自然です"
+
+    red_y = np.nonzero(red_mask)[0]
+    box_y = np.nonzero(box_mask)[0]
+    # 背景は文字を含む範囲に敷かれる
+    assert box_y.min() <= red_y.min() and box_y.max() >= red_y.max()
+
+
+# --- 校正 (FONT_EM_RATIO) と BOX の扱い ----------------------------------
+
+
+def test_layout_em_size_uses_calibration() -> None:
+    """プレビュー用の実寸は Fontsize × 校正係数であること。"""
+    lay = style_from_preset("standard").layout(1920, 1080)
+    assert lay.em_size == pytest.approx(lay.font_size * FONT_EM_RATIO, abs=0.01)
+
+
+def test_box_style_paints_with_outline_colour() -> None:
+    """BOX は libass の仕様に合わせ, 箱の色を OutlineColour に入れること。"""
+    style = SubtitleStyle(
+        border_style=3, back_color="#00ff0080", outline=4.0, outline_color="#0000ffff"
+    )
+    fields = parse_ass_style(to_ass([], width=1280, height=720, style=style))
+    layout = style.layout(1280, 720)
+    # 箱の色 = back_color (outline_color ではない)
+    assert fields["OutlineColour"] == to_ass_color(layout.back_color)
+    assert fields["BorderStyle"] == "3"
+    assert float(fields["Outline"]) > 0
+
+
+def test_box_style_keeps_minimum_padding() -> None:
+    """余白 0 でも箱が出るよう下限が入ること (ASS とプレビュー共通)。"""
+    lay = SubtitleStyle(border_style=3, outline=0.0).layout(1920, 1080)
+    assert lay.outline >= lay.font_size * 0.12 - 0.01
+
+
+def test_normal_style_keeps_outline_as_specified() -> None:
+    """通常スタイルでは余白の下限を掛けないこと。"""
+    lay = SubtitleStyle(border_style=1, outline=0.0).layout(1920, 1080)
+    assert lay.outline == 0.0
+
+
+@requires_ffmpeg
+@requires_render
+def test_rendered_glyph_size_matches_calibration(
+    tmp_path: Path, black_video: Path
+) -> None:
+    """実測の全角送りが FONT_EM_RATIO と一致すること。
+
+    これが崩れると「プレビューの文字サイズ = 焼き込みの文字サイズ」が崩れる。
+    """
+    style = SubtitleStyle(
+        position="top", primary="#ffffff", outline=0.0, shadow=0.0, size_ratio=64 / 1080
+    )
+    lay = style.layout(BLACK_MP4_W, BLACK_MP4_H)
+
+    def bbox_width(text: str) -> int:
+        out = tmp_path / f"w{len(text)}.mp4"
+        burn_in(
+            black_video, [Cue(0.0, BLACK_MP4_SECONDS, [text])], out,
+            width=BLACK_MP4_W, height=BLACK_MP4_H,
+            opts=__import__("jimaku.burn", fromlist=["BurnOptions"]).BurnOptions(style=style),
+        )
+        frame = grab_frame(out)
+        mask = frame.max(axis=2) > 120
+        xs = np.nonzero(mask)[1]
+        assert xs.size > 0
+        return int(xs.max() - xs.min() + 1)
+
+    advance = (bbox_width("あ" * 8) - bbox_width("あ" * 2)) / 6
+    assert advance == pytest.approx(lay.font_size * FONT_EM_RATIO, rel=0.08)

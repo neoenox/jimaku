@@ -14,6 +14,7 @@ import jimaku.jobs.runner as runner_mod
 from jimaku.jobs import JobStore, QueueFull
 from jimaku.pipeline import RunOptions
 from jimaku.server import create_app
+from jimaku.subtitle import FONT_EM_RATIO
 
 from .conftest import fake_run_result
 
@@ -367,8 +368,9 @@ def test_upload_accepts_style_json(client: TestClient, sample_mp4: Path) -> None
     assert style["bold"] is True
 
     lay = job["layout"]
-    # 360p の動画なので, 1080p 換算 72px → 実寸 24px
-    assert lay["fontSize"] == round(360 * 72 / 1080)
+    # fontSizePx は「見える文字サイズ」。ASS の Fontsize は校正係数で割り戻す
+    assert lay["fontSize"] == round(360 * 72 / FONT_EM_RATIO / 1080)
+    assert lay["emSize"] == pytest.approx(72 * 360 / 1080, abs=0.5)
     assert lay["alignment"] == 8  # top
 
 

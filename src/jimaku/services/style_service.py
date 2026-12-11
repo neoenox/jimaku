@@ -11,7 +11,12 @@ from dataclasses import replace
 from typing import Any
 
 from ..errors import BadRequest
-from ..subtitle import REFERENCE_HEIGHT, SubtitleStyle, style_from_preset
+from ..subtitle import (
+    FONT_EM_RATIO,
+    REFERENCE_HEIGHT,
+    SubtitleStyle,
+    style_from_preset,
+)
 
 _TRUE = {"true", "1", "yes", "on"}
 _FALSE = {"false", "0", "no", "off"}
@@ -54,7 +59,11 @@ class StyleService:
             if data.get("font"):
                 changes["font"] = str(data["font"])
             if data.get("fontSizePx") is not None:
-                changes["size_ratio"] = float(data["fontSizePx"]) / REFERENCE_HEIGHT
+                # UI の値は「画面に見える文字サイズ」。ASS の Fontsize は
+                # フォントの ascent+descent 基準なので, 校正係数で割り戻す。
+                changes["size_ratio"] = (
+                    float(data["fontSizePx"]) / FONT_EM_RATIO / REFERENCE_HEIGHT
+                )
             if data.get("outlinePx") is not None:
                 changes["outline"] = float(data["outlinePx"])
             if data.get("shadowPx") is not None:

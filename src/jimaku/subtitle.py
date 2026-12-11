@@ -94,6 +94,14 @@ ALIGNMENT_POSITION = {v: k for k, v in POSITION_ALIGNMENT.items()}
 #: outline / shadow の基準動画高さ (この高さの px として指定する)
 REFERENCE_HEIGHT = 1080
 
+#: libass の ``Fontsize`` と実際の全角送りの比。
+#:
+#: ASS の Fontsize はフォントの ascent+descent を 1 とするため, 全角1文字の
+#: 送りは Fontsize より小さくなる。Yu Gothic UI / 1280x720 / 全角「あ」の
+#: 実測で **0.616**。プレビューの CSS フォントサイズはこの係数を掛けて
+#: 実際の見た目に合わせる (焼き込み側は変えない)。
+FONT_EM_RATIO = 0.616
+
 
 def parse_color(value: str) -> tuple[int, int, int, int]:
     """``#RGB`` / ``#RRGGBB`` / ``#RRGGBBAA`` を (r, g, b, a) に変換する。
@@ -140,6 +148,7 @@ class StyleLayout:
 
     font: str
     font_size: int
+    em_size: float
     bold: bool
     primary: str
     outline_color: str
@@ -156,6 +165,7 @@ class StyleLayout:
         return {
             "font": self.font,
             "fontSize": self.font_size,
+            "emSize": self.em_size,
             "bold": self.bold,
             "primary": self.primary,
             "outlineColor": self.outline_color,
@@ -200,14 +210,20 @@ class SubtitleStyle:
     def layout(self, width: int, height: int) -> StyleLayout:
         """動画サイズに対する実際の描画値を返す (ASS とプレビューの共通元)。"""
         scale = height / REFERENCE_HEIGHT
+        font_size = self.font_size(height)
+        outline = round(self.outline * scale, 3)
+        if self.border_style == 3:
+            # BOX は Outline が「箱の余白」になる。0 だと箱が出ないため下限を設ける。
+            outline = max(outline, round(font_size * 0.12, 3))
         return StyleLayout(
             font=self.font,
-            font_size=self.font_size(height),
+            font_size=font_size,
+            em_size=round(font_size * FONT_EM_RATIO, 2),
             bold=self.bold,
             primary=normalize_color(self.primary),
             outline_color=normalize_color(self.outline_color),
             back_color=normalize_color(self.back_color),
-            outline=round(self.outline * scale, 3),
+            outline=outline,
             shadow=round(self.shadow * scale, 3),
             alignment=self.alignment,
             position=self.position,
@@ -241,7 +257,9 @@ class SubtitleStyle:
         """
         return {
             "font": self.font,
-            "fontSizePx": round(self.size_ratio * REFERENCE_HEIGHT),
+            # 画面に見える文字サイズ (1080p 換算)。ASS の Fontsize とは
+            # FONT_EM_RATIO の分だけ違うため, ここでは実寸を返す。
+            "fontSizePx": round(self.size_ratio * REFERENCE_HEIGHT * FONT_EM_RATIO),
             "bold": self.bold,
             "primary": normalize_color(self.primary),
             "outlineColor": normalize_color(self.outline_color),
@@ -262,11 +280,13 @@ STYLE_PRESETS: dict[str, SubtitleStyle] = {
     "cinema": SubtitleStyle(
         size_ratio=0.048, outline=1.8, shadow=1.6, margin_v_ratio=0.07
     ),
+    # BOX は libass では OutlineColour で塗られ, Outline が余白になる。
+    # back_color が「箱の色」として to_ass で使われる。
     "box": SubtitleStyle(
         size_ratio=0.05,
         border_style=3,
         back_color="#000000b3",
-        outline=0.0,
+        outline=4.5,
         shadow=0.0,
     ),
 }
@@ -292,6 +312,13 @@ def to_ass(
 ) -> str:
     style = (style or SubtitleStyle()).normalized()
     lay = style.layout(width, height)
+    # libass の BorderStyle=3 (BOX) は OutlineColour で塗られる。
+    # 利用者から見た「箱の色」は back_color なので, ここで差し替える。
+    outline_colour = (
+        to_ass_color(lay.back_color)
+        if lay.border_style == 3
+        else to_ass_color(lay.outline_color)
+    )
 
     header = f"""[Script Info]
 ScriptType: v4.00+
@@ -303,7 +330,7 @@ YCbCr Matrix: TV.709
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Default,{lay.font},{lay.font_size},{to_ass_color(lay.primary)},&H000000FF,{to_ass_color(lay.outline_color)},{to_ass_color(lay.back_color)},{-1 if lay.bold else 0},0,0,0,100,100,0,0,{lay.border_style},{lay.outline},{lay.shadow},{lay.alignment},{lay.margin_lr},{lay.margin_lr},{lay.margin_v},{style.encoding}
+Style: Default,{lay.font},{lay.font_size},{to_ass_color(lay.primary)},&H000000FF,{outline_colour},{to_ass_color(lay.back_color)},{-1 if lay.bold else 0},0,0,0,100,100,0,0,{lay.border_style},{lay.outline},{lay.shadow},{lay.alignment},{lay.margin_lr},{lay.margin_lr},{lay.margin_v},{style.encoding}
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text

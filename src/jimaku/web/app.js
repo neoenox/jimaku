@@ -608,7 +608,9 @@ function applyLayout() {
   s.width = `${r.w}px`;
   s.height = `${r.h}px`;
   s.fontFamily = `"${lay.font}", "Yu Gothic UI", "Hiragino Sans", sans-serif`;
-  s.fontSize = `${lay.fontSize * f}px`;
+  // libass の Fontsize は ascent+descent 基準なので, 実際の文字サイズは
+  // サーバが返す emSize (Fontsize × 校正係数) を使う。
+  s.fontSize = `${(lay.emSize ?? lay.fontSize) * f}px`;
   s.fontWeight = lay.bold ? "700" : "400";
   s.color = lay.primary;
   s.lineHeight = "1.25";
@@ -629,11 +631,13 @@ function applyLayout() {
   s.paddingTop = lay.position === "top" ? `${margin}px` : "0";
   s.paddingBottom = lay.position === "bottom" ? `${margin}px` : "0";
 
+  // BOX は libass と同じく「文字の外側に余白ぶん広がる矩形」。
+  // padding だと文字位置がずれるので, 位置を変えない box-shadow で描く。
+  const boxPad = Math.max(0, lay.outline * f);
   for (const span of overlay.children) {
-    span.style.background = box ? lay.backColor : "transparent";
-    span.style.padding = box
-      ? `${(lay.fontSize * f * 0.07).toFixed(1)}px ${(lay.fontSize * f * 0.16).toFixed(1)}px`
-      : "0";
+    span.style.background = "transparent";
+    span.style.padding = "0";
+    span.style.boxShadow = box ? `0 0 0 ${boxPad.toFixed(2)}px ${lay.backColor}` : "none";
   }
 }
 

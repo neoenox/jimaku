@@ -51,6 +51,7 @@ FONT_EM_RATIOS: dict[str, float] = {
     "Yu Gothic UI": 0.616,
     "Yu Gothic": 0.616,
     "Noto Sans CJK JP": 0.690,
+    "Noto Sans JP": 0.690,
 }
 DEFAULT_FONT_EM_RATIO = 0.616
 
@@ -148,8 +149,17 @@ def resolve_font(requested: str) -> str:
     return requested
 
 
+def is_calibrated(family: str) -> bool:
+    """そのフォントの校正係数が実測値かどうか。"""
+    return any(key.lower() in family.lower() for key in FONT_EM_RATIOS)
+
+
 def font_em_ratio(family: str) -> float:
-    """そのフォントの「全角送り / ASS Fontsize」の比。"""
+    """そのフォントの「全角送り / ASS Fontsize」の比。
+
+    未測定のフォントは既定値を使う。プレビューの一致は保証されないため,
+    :func:`is_calibrated` で区別できるようにしている。
+    """
     for key, ratio in FONT_EM_RATIOS.items():
         if key.lower() in family.lower():
             return ratio
@@ -167,5 +177,6 @@ __all__ = [
     "fontconfig_families",
     "has_japanese_font",
     "installed_fonts",
+    "is_calibrated",
     "resolve_font",
 ]

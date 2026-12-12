@@ -37,6 +37,7 @@ ProgressCB = Callable[[float, str], None]
 DEFAULT_MAX_QUEUE = 8
 DEFAULT_KEEP_JOBS = 20
 DEFAULT_TTL_HOURS = 24.0
+DEFAULT_MAX_UPLOAD_SLOTS = 4
 
 
 class JobStore:
@@ -47,6 +48,7 @@ class JobStore:
         max_queue: int = DEFAULT_MAX_QUEUE,
         keep_jobs: int = DEFAULT_KEEP_JOBS,
         ttl_seconds: float = DEFAULT_TTL_HOURS * 3600,
+        max_upload_slots: int = DEFAULT_MAX_UPLOAD_SLOTS,
         runner: JobRunner | None = None,
     ) -> None:
         self.root = root
@@ -54,7 +56,9 @@ class JobStore:
         self.max_queue = max_queue
         self.keep_jobs = keep_jobs
         self.ttl_seconds = ttl_seconds
+        self.max_upload_slots = max(1, int(max_upload_slots))
         self.runner = runner or JobRunner()
+        self._uploads = 0
         self._jobs: dict[str, Job] = {}
         self._order: deque[str] = deque()
         self._lock = threading.Lock()
@@ -118,19 +122,29 @@ class JobStore:
             expired = [j for j in finished if now - j.updated > self.ttl_seconds]
             excess = finished[: max(0, len(finished) - self.keep_jobs)]
             victims = {j.id: j for j in [*expired, *excess]}
-            for job_id in list(victims):
-                self._jobs.pop(job_id, None)
-                with contextlib.suppress(ValueError):
-                    self._order.remove(job_id)
         for job in victims.values():
-            self.remove_dir(job.workdir)
-            logger.info("古いジョブを削除しました: %s (%s)", job.id, job.filename)
+            # ファイルを消せてから登録を外す (消せないのに情報を失わない)
+            if self.purge(job):
+                logger.info("古いジョブを削除しました: %s (%s)", job.id, job.filename)
 
     # -- 投入 ----------------------------------------------------------
 
     def queue_size(self) -> int:
         with self._lock:
             return len(self._queue)
+
+    def reserve_upload(self) -> None:
+        """同時アップロードの枠を取る。取れなければ QueueFull。"""
+        with self._lock:
+            if self._uploads >= self.max_upload_slots:
+                raise QueueFull(
+                    f"同時アップロードが上限 ({self.max_upload_slots}) に達しています"
+                )
+            self._uploads += 1
+
+    def release_upload(self) -> None:
+        with self._lock:
+            self._uploads = max(0, self._uploads - 1)
 
     def create(self, filename: str) -> Job:
         job_id = uuid.uuid4().hex[:12]
@@ -212,17 +226,24 @@ class JobStore:
         Returns:
             ``"deferred"`` (実行中で後片付けを待つ) / ``"now"`` (即削除した)
         """
-        job = self._jobs.get(job_id)
-        if job is None or job.delete_requested:
-            raise KeyError(job_id)
-        if job.status == RUNNING:
-            # ワーカーが同じディレクトリへ書いている最中に消してはいけない
-            job.cancel.set()
-            job.delete_requested = True
-            job.message = "中断して削除します"
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None or job.delete_requested:
+                raise KeyError(job_id)
+            if job.status == RUNNING:
+                # ワーカーが同じディレクトリへ書いている最中に消してはいけない
+                job.cancel.set()
+                job.delete_requested = True
+                job.message = "中断して削除します"
+                job.updated = time.time()
+                return "deferred"
+            # 待機中ならキューから外す (取り出し済みなら RUNNING なのでここへ来ない)
+            for i, (qid, _, _, _) in enumerate(self._queue):
+                if qid == job_id:
+                    del self._queue[i]
+                    break
+            job.status = CANCELLED
             job.updated = time.time()
-            return "deferred"
-        self.cancel(job_id)  # 待機中ならキューから外す
         self.purge(job)
         return "now"
 
@@ -265,11 +286,33 @@ class JobStore:
             )
             self._worker.start()
 
+    def _claim(self) -> tuple[tuple[str, RunOptions, Path, str] | None, bool]:
+        """キューから1件取り出し, 同じロック内で RUNNING にする。
+
+        取り出しと状態遷移を分けると, その隙間の削除要求が
+        「まだ待機中」と誤判定してファイルを消してしまう。
+
+        Returns:
+            (取り出した項目 or None, 捨てたか)
+        """
+        with self._lock:
+            if not self._queue:
+                return None, False
+            candidate = self._queue.popleft()
+            job = self._jobs.get(candidate[0])
+            if job is None or job.delete_requested:
+                return None, True
+            job.status = RUNNING
+            job.message = "開始"
+            job.updated = time.time()
+            return candidate, False
+
     def _loop(self) -> None:
         while True:
-            with self._lock:
-                item = self._queue.popleft() if self._queue else None
+            item, skipped = self._claim()
             if item is None:
+                if skipped:
+                    continue
                 self._wake.wait(timeout=1.0)
                 self._wake.clear()
                 continue

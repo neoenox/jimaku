@@ -94,6 +94,19 @@ class JobService:
     async def create(
         self, filename: str, chunks: AsyncIterator[bytes], req: CreateJobRequest
     ) -> Job:
+        # アップロード中の件数を制限する (受信中の巨大ファイルで容量を食い潰さない)
+        try:
+            self.store.reserve_upload()
+        except QueueFull as exc:
+            raise QueueFullError(str(exc)) from exc
+        try:
+            return await self._create_reserved(filename, chunks, req)
+        finally:
+            self.store.release_upload()
+
+    async def _create_reserved(
+        self, filename: str, chunks: AsyncIterator[bytes], req: CreateJobRequest
+    ) -> Job:
         if self.store.queue_size() >= self.store.max_queue:
             raise QueueFullError("待機中のジョブが上限に達しています")
 

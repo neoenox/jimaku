@@ -239,7 +239,9 @@ class SubtitleStyle:
         pos = self.position if self.position in POSITION_ALIGNMENT else "bottom"
         return replace(
             self,
-            size_ratio=min(0.15, max(0.015, float(self.size_ratio))),
+            # UI の上限 120px (1080p 換算) を表現できる範囲にする。
+            # 120 / 0.616 / 1080 ≈ 0.180 なので 0.25 まで許す。
+            size_ratio=min(0.25, max(0.015, float(self.size_ratio))),
             outline=min(20.0, max(0.0, float(self.outline))),
             shadow=min(20.0, max(0.0, float(self.shadow))),
             margin_v_ratio=min(0.4, max(0.0, float(self.margin_v_ratio))),

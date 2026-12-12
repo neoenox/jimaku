@@ -240,6 +240,21 @@ def _line_cost(width: float, ideal: float, max_width: float) -> float:
     return cost
 
 
+def _line_allowed(chunks: list[Chunk], start: int, end: int) -> bool:
+    """禁則を破らない行か。
+
+    - 行末に開き括弧 (``「（`` など) を置かない
+    - 行頭に句読点・閉じ括弧 (``、。」`` など) を置かない
+    """
+    if start >= end:
+        return False
+    ends_with_open = chunks[end - 1].text[-1:] in NO_LINE_END
+    starts_with_punct = (
+        end < len(chunks) and chunks[end].text[:1] in NO_LINE_START
+    )
+    return not (ends_with_open or starts_with_punct)
+
+
 def _split_costs(lines: list[str]) -> float:
     """行末・行頭の禁則ペナルティ。"""
     cost = 0.0
@@ -301,10 +316,9 @@ def wrap_text(
     # 必要な行数 (幅だけから見た下限)
     need = max(1, min(max_lines, int(-(-total // max_width))))
 
-    best: tuple[float, list[str]] | None = None
-    for n_lines in range(need, max_lines + 1):
+    def solve(n_lines: int, *, strict: bool) -> tuple[float, list[str]] | None:
+        """n_lines 行に分割する。strict なら禁則違反の遷移を捨てる。"""
         ideal = total / n_lines
-        # DP: dp[k][i] = 先頭 i 個の文節を k 行に置いたときの最小コスト
         INF = float("inf")
         dp = [[INF] * (n + 1) for _ in range(n_lines + 1)]
         back: list[list[int]] = [[-1] * (n + 1) for _ in range(n_lines + 1)]
@@ -316,24 +330,37 @@ def wrap_text(
                     w += widths[j]
                     if dp[k - 1][j] == INF:
                         continue
+                    if strict and not _line_allowed(chunks, j, i):
+                        continue
                     cost = dp[k - 1][j] + _line_cost(w, ideal, max_width)
                     if cost < dp[k][i]:
                         dp[k][i] = cost
                         back[k][i] = j
         if dp[n_lines][n] == INF:
-            continue
+            return None
         lines: list[str] = []
         i = n
         for k in range(n_lines, 0, -1):
             j = back[k][i]
             if j < 0:
-                break
+                return None
             lines.append("".join(c.text for c in chunks[j:i]))
             i = j
         lines.reverse()
         if len(lines) != n_lines:
+            return None
+        return dp[n_lines][n], lines
+
+    best: tuple[float, list[str]] | None = None
+    for n_lines in range(need, max_lines + 1):
+        # まず禁則を守る分割だけを探し, 不可能なときだけペナルティ方式に落とす
+        solution = solve(n_lines, strict=True)
+        if solution is None:
+            solution = solve(n_lines, strict=False)
+        if solution is None:
             continue
-        cost = dp[n_lines][n] + _split_costs(lines)
+        cost, lines = solution
+        cost += _split_costs(lines)
         # 行数が少ない方をわずかに優遇
         cost += n_lines * 1.5
         if best is None or cost < best[0]:

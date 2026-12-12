@@ -86,3 +86,53 @@ def build_guard(settings: Settings) -> Callable[[Request, Handler], Awaitable[Re
 
 def is_loopback_host(host: str) -> bool:
     return host.strip("[]").lower() in {"127.0.0.1", "localhost", "::1"}
+
+
+class BodyTooLarge(Exception):
+    """受信中の本文が上限を超えた。"""
+
+
+class BodySizeLimitMiddleware:
+    """Content-Length に頼らず, 実際の受信バイト数で打ち切る ASGI ミドルウェア。
+
+    multipart は解析段階で一時ファイルへスプールされるため,
+    ``Content-Length`` を見るだけでは chunked 転送で上限を回避できる。
+    ここで受信量を数え, 超えたら 413 を返す。
+    """
+
+    def __init__(self, app, max_bytes: int) -> None:
+        self.app = app
+        self.max_bytes = max_bytes
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        received = 0
+        started = False
+
+        async def limited_receive():
+            nonlocal received
+            message = await receive()
+            if message.get("type") == "http.request":
+                received += len(message.get("body", b""))
+                if received > self.max_bytes:
+                    raise BodyTooLarge
+            return message
+
+        async def limited_send(message):
+            nonlocal started
+            if message.get("type") == "http.response.start":
+                started = True
+            await send(message)
+
+        try:
+            await self.app(scope, limited_receive, limited_send)
+        except BodyTooLarge:
+            if started:
+                return
+            response = JSONResponse(
+                {"detail": "ファイルが大きすぎます"}, status_code=413
+            )
+            await response(scope, receive, send)

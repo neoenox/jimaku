@@ -5,7 +5,7 @@
 `jimaku`（字幕）は、動画の音声を **完全ローカル** で文字起こしして字幕ファイルを作るツールです。
 faster-whisper で認識し、**日本語の文節単位で改行**し、**発話と字幕の同期**を崩さないようにタイミングを決めます。
 
-```
+```text
 動画 ─▶ 音声抽出 ─▶ Whisper 認識(単語時刻つき) ─▶ キュー分割 ─▶ 文節改行 ─▶ タイミング補正 ─▶ SRT/VTT/TXT/ASS
                                                                                     └─▶ 焼き込み動画
 ```
@@ -16,7 +16,7 @@ faster-whisper で認識し、**日本語の文節単位で改行**し、**発�
 |---|---|
 | **オフライン** | API キー不要。音声は外部に送信しません。 |
 | **GPU 対応** | NVIDIA GPU があれば自動で CUDA を使用（無ければ CPU int8）。初期化に失敗したら CPU へ退避します。 |
-| **自然な改行** | SudachiPy で形態素解析し、**文節境界**でのみ折り返します。文字数で切ることはしません。 |
+| **自然な改行** | SudachiPy で形態素解析し、**文節境界**で折り返します。文字数で切ることはしません（1行に収まらない長い文節だけ例外）。 |
 | **同期を優先** | 字幕の開始は**発話の開始そのもの**。前の字幕の都合で後ろへずらしません（遅出ししない）。 |
 | **読めないときは結合** | 制約を満たせない場合、無理に伸ばさず**隣の字幕と結合**します。それでも無理なら件数を報告します。 |
 | **確認と修正** | Web UI で動画を再生しながら字幕を確認し、テキストと時刻をその場で修正できます。 |
@@ -77,7 +77,7 @@ uv run jimaku serve --open
 
 ## 主なオプション
 
-```
+```text
 認識
   -m, --model          large-v3 (既定) / turbo / medium / small / kotoba / HF のモデルID
       --device         auto (既定) / cuda / cpu
@@ -115,13 +115,17 @@ uv run jimaku serve --open
 
 ### 改行（文節単位）
 
-```
+```text
 × 文字数で折り返す             ○ 文節で折り返す
 駅前の新しいカフェに行っ        駅前の新しいカフェに
 てみたいんですよ。              行ってみたいんですよ。
 ```
 
 - 行頭禁則（`、。」` などを行頭に置かない）と行末禁則（`「（` を行末に置かない）を守ります。
+  これらは**分割の制約**として扱い、禁則を破る分割は選びません。
+- ただし **1行の幅を超える長い文節**（例: `国際情報通信研究開発機構`）は、
+  他に置き場所が無いため文字単位で分割します。この場合だけ「文節境界のみ」の
+  例外になります。
 - 行の長さが揃うように分割位置を選びます。
 - `--max-cue-width` を超える文は、読点や文節の境界で複数の字幕に分かれます。
 - 「まず、」「また、」だけの断片字幕は作りません（前後に吸収します）。
@@ -141,7 +145,7 @@ uv run jimaku serve --open
 
 短い発話が連続する例（「はい。」0.00–0.48 →「そうです。」0.48–）:
 
-```
+```text
 結合できる   → 「はい。そうです。」1枚（0.00–）
 結合できない → 「はい。」0.00–0.43 /「そうです。」0.48–（遅れ 0.00 秒）+ 制約未達を報告
 ```
@@ -165,7 +169,7 @@ Web UI でジョブが完了すると「スタイル」が出ます。変更は�
 
 数値の出所を1か所に集約しています。
 
-```
+```text
 SubtitleStyle.layout(width, height)  →  StyleLayout（動画座標の px）
         │
         ├─▶ ASS の Style 行 (Fontsize / Outline / Shadow / Alignment / MarginV)
@@ -191,6 +195,10 @@ ASS の `Fontsize` はフォントの **ascent + descent** を 1 とするため
 `tests/test_render.py::test_rendered_glyph_size_matches_calibration` で
 実際に焼き込んだ文字の送りを測って検証しています。
 
+係数を実測してあるのは **Yu Gothic UI / Yu Gothic / Noto Sans CJK JP / Noto Sans JP** だけです。
+それ以外のフォントは既定値（0.616）を使うため、プレビューの文字サイズは
+近似になります（`jimaku.fonts.is_calibrated()` で判定できます）。
+
 ### BOX スタイル
 
 libass の `BorderStyle=3`（不透明ボックス）は **箱を `OutlineColour` で塗り、
@@ -208,7 +216,7 @@ libass の `BorderStyle=3`（不透明ボックス）は **箱を `OutlineColour
 - ASS の Style 行と `layout()` の値が一致すること（解像度 3 種）
 - 実際に焼き込んだフレームをデコードし、**文字の位置・色・縁取り**が指定どおりであること
 
-```
+```text
 上端指定  → 画素 y=41..69 (720p の 5.7%..9.6%), 平均色 RGB=(182,1,9)  ← 赤・上端
 ```
 
@@ -250,7 +258,8 @@ uv run jimaku serve --host 0.0.0.0 --token <自分のトークン>
 |---|---|
 | トークン認証 | `X-Jimaku-Token` ヘッダ、`Authorization: Bearer`、または `?token=` |
 | Host 検証 | ループバック名・IP 直指定・`--allow-host` で許可したホスト名のみ（DNS リバインディング対策） |
-| アップロード上限 | `Content-Length` の時点で拒否。既定 4GB（`--max-upload-mb`） |
+| アップロード上限 | `Content-Length` と**実際の受信バイト数**の両方で拒否（chunked 転送も可）。既定 4GB（`--max-upload-mb`） |
+| 同時アップロード | 既定 4 件まで。超過は 429（受信中の巨大ファイルで容量を食い潰さない） |
 | 形式検証 | 拡張子の許可リスト。メディアとして読めるかは ffprobe で検証 |
 | 空き容量 | 1GB を切っていたら受け付けません |
 | 待機ジョブ | 既定 8 件（`--max-queue`）。超えると 429 |
@@ -275,7 +284,7 @@ uv run jimaku serve --host 0.0.0.0 --token <自分のトークン>
 ## 開発
 
 ```bash
-uv run pytest            # 158 件
+uv run pytest            # 246 件
 uvx ruff check src tests
 uv run jimaku doctor
 ```
@@ -295,7 +304,7 @@ CI（GitHub Actions）で Windows と Ubuntu の両方について
 
 ## 構成
 
-```
+```text
 src/jimaku/
   audio.py     ffmpeg で 16kHz モノラルにデコード（ストリーミング）/ ffprobe
   asr.py       faster-whisper（単語タイムスタンプ・VAD・モデルキャッシュ）

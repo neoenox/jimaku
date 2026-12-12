@@ -137,13 +137,21 @@ def test_lead_in_can_advance_display() -> None:
 
 
 def test_clean_words_removes_duplicate_hallucination() -> None:
+    # hallucination は「同じ時刻で再生される」のが特徴
     words = [
         w("今日は", 0.0, 0.4),
-        w("今日は", 0.4, 0.8),
+        w("今日は", 0.0, 0.4),
         w("いい天気", 0.8, 1.4),
     ]
     cleaned = clean_words(words)
     assert "".join(x.text for x in cleaned) == "今日はいい天気"
+
+
+def test_clean_words_keeps_repetition_with_progressing_time() -> None:
+    # 時間が進んでいる繰り返しは正当な発話
+    words = [w("今日は", 0.0, 0.4), w("今日は", 0.5, 0.9), w("いい天気", 1.0, 1.4)]
+    cleaned = clean_words(words)
+    assert "".join(x.text for x in cleaned) == "今日は今日はいい天気"
 
 
 def test_clean_words_fixes_backwards_time() -> None:
@@ -199,10 +207,9 @@ def test_clean_words_keeps_legitimate_repeated_char() -> None:
 
 
 def test_clean_words_drops_repeated_block() -> None:
+    # 同じ時刻で丸ごと再生されるループ
     block = mimic("そうですね。", 0.0)
-    words = block + [
-        w(x.text, x.start + 0.1, x.end + 0.1) for x in block
-    ]
+    words = block + [w(x.text, x.start, x.end) for x in block]
     cleaned = clean_words(words)
     assert "".join(x.text for x in cleaned) == "そうですね。"
 

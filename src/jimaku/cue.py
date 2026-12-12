@@ -108,6 +108,12 @@ class CueOptions:
         )
         opts.min_duration = max(0.1, float(opts.min_duration))
         opts.max_duration = max(opts.min_duration, float(opts.max_duration))
+        # 負値を許すと「発話が終わる前に字幕が消える」「開始が遅れる」ため,
+        # 0 以上に丸める。
+        opts.tail = min(2.0, max(0.0, float(opts.tail)))
+        opts.lead_in = min(2.0, max(0.0, float(opts.lead_in)))
+        opts.min_gap = min(1.0, max(0.0, float(opts.min_gap)))
+        opts.max_cps = max(0.0, float(opts.max_cps))
         return opts
 
 
@@ -124,8 +130,8 @@ def _is_dup(prev: Word, cur: Word) -> bool:
     """
     if cur.text != prev.text:
         return False
-    if len(cur.text) > 1:
-        return cur.start <= prev.end + 0.25
+    # 同じ語が同じ時刻で再生されている = ループ。
+    # 時間が進んでいる場合は正当な繰り返し (「とても」「ますます」) なので残す。
     return abs(cur.start - prev.start) <= 0.05
 
 
@@ -143,15 +149,16 @@ def _drop_repeated_blocks(words: list[Word], max_block: int = 12) -> list[Word]:
             # 全部同じ文字の繰り返し (「あああ…」) は正当な発話なので残す
             if len({x.text for x in first}) < 2:
                 continue
-            # 2ブロック目が1ブロック目の直後にある場合のみループとみなす
-            if second[0].start <= first[-1].end + 0.5:
+            # ループ hallucination は「同じ時刻で再生される」のが特徴。
+            # 正当な言い直しは時間が進むので消してはいけない。
+            if second[0].start <= first[0].start + 0.05:
                 del out[n - size :]
                 break
     return out
 
 
-def clean_words(words: list[Word]) -> list[Word]:
-    """空白・重複・時刻の逆行をならす。"""
+def _prepare(words: list[Word]) -> list[Word]:
+    """空白を整え, 空の語を落とす。"""
     out: list[Word] = []
     for w in words:
         text = w.text
@@ -164,18 +171,46 @@ def clean_words(words: list[Word]) -> list[Word]:
         if not text:
             continue
         start = max(0.0, float(w.start))
-        end = max(start, float(w.end))
-        if out:
-            prev = out[-1]
-            if _is_dup(prev, w):
-                prev.end = max(prev.end, end)
-                continue
-            # 時刻の逆行を防ぐ
-            if start < prev.end - 0.02:
-                start = prev.end
-                end = max(start, end)
-        out.append(Word(start=start, end=end, text=text, prob=w.prob))
-    return _drop_repeated_blocks(out)
+        out.append(
+            Word(start=start, end=max(start, float(w.end)), text=text, prob=w.prob)
+        )
+    return out
+
+
+def _drop_duplicate_words(words: list[Word]) -> list[Word]:
+    """同じ語が同じ時刻で重複したら1つにまとめる (ループ hallucination)。"""
+    out: list[Word] = []
+    for w in words:
+        if out and _is_dup(out[-1], w):
+            out[-1].end = max(out[-1].end, w.end)
+            continue
+        out.append(w)
+    return out
+
+
+def _clamp_monotonic(words: list[Word]) -> list[Word]:
+    """時刻の逆行をならす。"""
+    out: list[Word] = []
+    for w in words:
+        start, end = w.start, w.end
+        if out and start < out[-1].end - 0.02:
+            start = out[-1].end
+            end = max(start, end)
+        out.append(Word(start=start, end=end, text=w.text, prob=w.prob))
+    return out
+
+
+def clean_words(words: list[Word]) -> list[Word]:
+    """空白・重複・時刻の逆行をならす。
+
+    重複の判定は「同じ時刻で再生されたこと」を条件にするため, 時刻の
+    逆行補正より **前** に行う。補正するとリプレイの署名が壊れ,
+    ループを取りこぼす / 正当な繰り返しを消す のどちらも起きる。
+    """
+    prepared = _prepare(words)
+    deduped = _drop_duplicate_words(prepared)
+    blocks = _drop_repeated_blocks(deduped)
+    return _clamp_monotonic(blocks)
 
 
 # --- 2. 文分割 ------------------------------------------------------------
@@ -372,13 +407,18 @@ def _apply_ends(cues: list[Cue], opts: CueOptions) -> None:
 
         need = cue.width / opts.max_cps if opts.max_cps > 0 else 0.0
         target = max(speech_end + opts.tail, start + max(opts.min_duration, need))
-        # 上限は tail 込みで max_duration に収める
-        end = min(target, start + opts.max_duration)
-        # 次の字幕と重ならない位置までしか出せない
-        if i + 1 < n:
-            end = min(end, cues[i + 1].start - opts.min_gap)
-        # ゼロ長だけは防ぐ (これ以上伸ばすと重なりを生む)
-        cue.end = max(end, start + 0.12)
+        # 次の字幕と重ならない上限
+        limit = (
+            cues[i + 1].start - opts.min_gap if i + 1 < n else float("inf")
+        )
+        # 上限は tail 込みで max_duration に収め, 次とも重ねない
+        end = min(target, start + opts.max_duration, limit)
+        # 下限は「重ならない範囲でだけ」持ち上げる。
+        # ここで limit を無視すると, 次の字幕が近いときに重なりができる。
+        cue.end = max(end, min(start + 0.12, limit))
+        # どうしても詰まっている場合はゼロ長にする (報告対象)。
+        # 次のキューは必ず start 以降なので, これで重なりは生じない。
+        cue.end = max(cue.end, start)
 
 
 def _merge_too_fast(cues: list[Cue], opts: CueOptions) -> list[Cue]:
@@ -472,6 +512,7 @@ def merge_short_cues(cues: list[Cue], opts: CueOptions) -> list[Cue]:
             and cue.width <= opts.merge_short_width
             and out[-1].width + cue.width <= opts.max_cue_width
             and cue.start - out[-1].end <= 0.6
+            and max(out[-1].end, cue.end) - out[-1].start <= opts.max_duration
         ):
             prev = out[-1]
             merged = prev.text + cue.text

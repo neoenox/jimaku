@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import itertools
 from typing import Any
 
 from ..config import SUBTITLE_FORMATS, Settings
@@ -48,6 +49,13 @@ class SubtitleService:
             cues.append(Cue(start=start, end=end, lines=[ln for ln in lines if ln]))
 
         cues.sort(key=lambda c: c.start)
+        # 重複した字幕は SRT/ASS として不正なので受け付けない
+        for prev, cur in itertools.pairwise(cues):
+            if prev.end > cur.start + 1e-6:
+                raise BadRequest(
+                    f"字幕が重なっています ({prev.start:.2f}-{prev.end:.2f} と "
+                    f"{cur.start:.2f}-{cur.end:.2f})"
+                )
         return cues
 
     # -- 反映 ----------------------------------------------------------

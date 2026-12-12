@@ -127,7 +127,8 @@ def test_style_normalized_clamps_values() -> None:
     style = SubtitleStyle(
         size_ratio=99.0, outline=-5.0, margin_v_ratio=9.0, position="nonsense"
     ).normalized()
-    assert 0.0 < style.size_ratio <= 0.15
+    # UI の上限 120px を表現できるだけの範囲 (0.25) まで許す
+    assert 0.0 < style.size_ratio <= 0.25
     assert style.outline >= 0.0
     assert style.margin_v_ratio <= 0.4
     assert style.position == "bottom"

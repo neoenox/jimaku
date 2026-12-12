@@ -32,7 +32,7 @@ from .jobs import Job, JobStore, QueueFull
 from .routes import Context, build_routers
 from .services import JobService, MediaService, StyleService, SubtitleService
 from .webapp.http_errors import status_for
-from .webapp.security import build_guard
+from .webapp.security import BodySizeLimitMiddleware, build_guard
 
 logger = logging.getLogger(__name__)
 
@@ -98,6 +98,10 @@ def create_app(
     )
 
     app = FastAPI(title="jimaku", version=__version__)
+    # Content-Length が無い (chunked) アップロードも受信バイト数で制限する
+    app.add_middleware(
+        BodySizeLimitMiddleware, max_bytes=settings.max_upload_bytes + (1 << 20)
+    )
     app.state.settings = settings
     app.state.store = store
     app.state.services = ctx

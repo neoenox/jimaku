@@ -5,7 +5,7 @@
 `jimaku`（字幕）は、動画の音声を **完全ローカル** で文字起こしして字幕ファイルを作るツールです。
 faster-whisper で認識し、**日本語の文節単位で改行**し、**発話と字幕の同期**を崩さないようにタイミングを決めます。
 
-```
+```text
 動画 ─▶ 音声抽出 ─▶ Whisper 認識(単語時刻つき) ─▶ キュー分割 ─▶ 文節改行 ─▶ タイミング補正 ─▶ SRT/VTT/TXT/ASS
                                                                                     └─▶ 焼き込み動画
 ```
@@ -77,7 +77,7 @@ uv run jimaku serve --open
 
 ## 主なオプション
 
-```
+```text
 認識
   -m, --model          large-v3 (既定) / turbo / medium / small / kotoba / HF のモデルID
       --device         auto (既定) / cuda / cpu
@@ -115,7 +115,7 @@ uv run jimaku serve --open
 
 ### 改行（文節単位）
 
-```
+```text
 × 文字数で折り返す             ○ 文節で折り返す
 駅前の新しいカフェに行っ        駅前の新しいカフェに
 てみたいんですよ。              行ってみたいんですよ。
@@ -145,7 +145,7 @@ uv run jimaku serve --open
 
 短い発話が連続する例（「はい。」0.00–0.48 →「そうです。」0.48–）:
 
-```
+```text
 結合できる   → 「はい。そうです。」1枚（0.00–）
 結合できない → 「はい。」0.00–0.43 /「そうです。」0.48–（遅れ 0.00 秒）+ 制約未達を報告
 ```
@@ -169,7 +169,7 @@ Web UI でジョブが完了すると「スタイル」が出ます。変更は�
 
 数値の出所を1か所に集約しています。
 
-```
+```text
 SubtitleStyle.layout(width, height)  →  StyleLayout（動画座標の px）
         │
         ├─▶ ASS の Style 行 (Fontsize / Outline / Shadow / Alignment / MarginV)
@@ -216,7 +216,7 @@ libass の `BorderStyle=3`（不透明ボックス）は **箱を `OutlineColour
 - ASS の Style 行と `layout()` の値が一致すること（解像度 3 種）
 - 実際に焼き込んだフレームをデコードし、**文字の位置・色・縁取り**が指定どおりであること
 
-```
+```text
 上端指定  → 画素 y=41..69 (720p の 5.7%..9.6%), 平均色 RGB=(182,1,9)  ← 赤・上端
 ```
 
@@ -284,7 +284,7 @@ uv run jimaku serve --host 0.0.0.0 --token <自分のトークン>
 ## 開発
 
 ```bash
-uv run pytest            # 158 件
+uv run pytest            # 246 件
 uvx ruff check src tests
 uv run jimaku doctor
 ```
@@ -304,7 +304,7 @@ CI（GitHub Actions）で Windows と Ubuntu の両方について
 
 ## 構成
 
-```
+```text
 src/jimaku/
   audio.py     ffmpeg で 16kHz モノラルにデコード（ストリーミング）/ ffprobe
   asr.py       faster-whisper（単語タイムスタンプ・VAD・モデルキャッシュ）

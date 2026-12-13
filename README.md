@@ -184,32 +184,50 @@ SubtitleStyle.layout(width, height)  →  StyleLayout（動画座標の px）
 ### 文字サイズの校正（実測に基づく）
 
 ASS の `Fontsize` はフォントの **ascent + descent** を 1 とするため、全角1文字の
-実際の送りは `Fontsize` より小さくなります（Yu Gothic UI / 720p / 全角「あ」の実測で
-**0.616 倍**）。この係数を `FONT_EM_RATIO` として持ち、
+実際の送りは `Fontsize` より小さくなります。係数は**フォント依存**なので実測表
+（`jimaku.fonts.FONT_EM_RATIOS`）で持ち、
 
 - 焼き込み: 従来どおり `Fontsize`（値は変えない）
-- プレビュー: `Fontsize × 0.616` を CSS の文字サイズに使う
+- プレビュー: `Fontsize × 係数` を CSS の文字サイズに使う
 - UI の「文字サイズ」: **見える大きさ（実寸）** で表示・入力する
 
-としています。係数がずれるとプレビューと出力の文字サイズが食い違うため、
-`tests/test_render.py::test_rendered_glyph_size_matches_calibration` で
-実際に焼き込んだ文字の送りを測って検証しています。
+としています。実測値（1280×720、全角「あ」2文字と8文字の送り差から算出）:
 
-係数を実測してあるのは **Yu Gothic UI / Yu Gothic / Noto Sans CJK JP / Noto Sans JP** だけです。
-それ以外のフォントは既定値（0.616）を使うため、プレビューの文字サイズは
-近似になります（`jimaku.fonts.is_calibrated()` で判定できます）。
+| フォント | 係数 |
+|---|---|
+| Yu Gothic UI | 0.616 |
+| Yu Gothic | 0.775 |
+| Meiryo UI | 0.643 |
+| Meiryo | 0.667 |
+| MS Gothic | 1.000 |
+| Noto Sans CJK JP | 0.690 |
+
+表に無いフォントは既定値（0.616）を使うため、プレビューの文字サイズは**近似**に
+なります。`layout.calibrated` が `false` になるので UI でも分かります
+（`jimaku.fonts.is_calibrated()`）。係数が表と実測でずれないよう、
+インストール済みフォントごとに焼いて測るテストを置いています。
 
 ### BOX スタイル
 
-libass の `BorderStyle=3`（不透明ボックス）は **箱を `OutlineColour` で塗り、
-`Outline` を余白として使う**という挙動でした（`BackColour` ではありません）。
+libass の `BorderStyle=3`（不透明ボックス）は **箱を `OutlineColour` で塗る**という
+挙動でした（`BackColour` ではありません）。箱の大きさは、4 解像度 × 3 サイズ ×
+`Outline` 0〜10 の実測から次の式でした。
+
+| 要素 | 式 |
+|---|---|
+| 高さ | `Fontsize + 2 × Outline` |
+| 幅 | 文字のインク幅 `+ 2 × Outline` |
+| `Outline = 0` | 箱が描かれない |
+
 そのため jimaku では
 
 - 利用者が指定する `back_color` を、ASS 生成時に `OutlineColour` へ割り当てる
-- `Outline` は箱の余白として扱い、0 のときは文字サイズの 12% を下限にする
-- プレビューは位置が動かない `box-shadow`（spread）で同じ矩形を描く
+- プレビューは `line-height = Fontsize` / `padding = Outline` / `margin = -Outline` で
+  **文字を動かさず外側に広げて**同じ矩形を描く
+- `BorderStyle=3` のときは `Outline` を 0 にしない（0 だと箱が出ない）
 
-としています。
+としています。幅はプレビューが送り幅、libass がインク幅を使うため、
+小さい文字では数 px だけプレビューが広くなります。
 
 この一致はテストで検証しています（`tests/test_render.py`）。
 

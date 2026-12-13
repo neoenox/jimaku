@@ -10,6 +10,10 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+# テストに必要なのは読み取りだけ
+permissions:
+  contents: read
+
 env:
   # Windows ランナーの既定コードページでは日本語の出力が UnicodeEncodeError になる
   PYTHONUTF8: "1"
@@ -62,3 +66,30 @@ jobs:
 
       - name: 動作環境の確認
         run: uv run jimaku doctor
+
+  browser:
+    name: browser E2E (playwright)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: uv をセットアップ
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: ffmpeg と日本語フォントを入れる
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg fonts-noto-cjk
+
+      - name: 依存関係を同期
+        run: uv sync --frozen
+
+      - name: Chromium を入れる
+        run: uv run playwright install --with-deps chromium
+
+      - name: ブラウザ実操作の E2E
+        run: uv run pytest tests/test_browser_e2e.py -q

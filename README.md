@@ -302,7 +302,7 @@ uv run jimaku serve --host 0.0.0.0 --token <自分のトークン>
 ## 開発
 
 ```bash
-uv run pytest            # 246 件
+uv run pytest            # 282 件
 uvx ruff check src tests
 uv run jimaku doctor
 ```

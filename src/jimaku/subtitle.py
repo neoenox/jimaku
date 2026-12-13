@@ -100,10 +100,10 @@ ALIGNMENT_POSITION = {v: k for k, v in POSITION_ALIGNMENT.items()}
 #: outline / shadow の基準動画高さ (この高さの px として指定する)
 REFERENCE_HEIGHT = 1080
 
-#: BOX スタイル (BorderStyle=3) の箱の高さ / Fontsize。
-#: libass は箱を「テキストのレイアウト枠」として描き, 高さは行の高さになる。
-#: 1280x720 での実測 (Fontsize 43 -> 54px, 64 -> 80px) から 1.25。
-BOX_LINE_HEIGHT = 1.25
+#: BOX スタイル (BorderStyle=3) の箱は「文字の枠 + 2×Outline」。
+#: 高さ = Fontsize + 2×Outline であることを, 4 解像度 / 3 フォントサイズ /
+#: outline 0〜10 で実測して確認した (誤差 1〜2px)。
+#: 幅も「文字のインク幅 + 2×Outline」(プレビューは送り幅を使うため僅かに広い)。
 
 #: libass の ``Fontsize`` と実際の全角送りの比 (既定フォントでの値)。
 #:
@@ -227,14 +227,17 @@ class SubtitleStyle:
         """動画サイズに対する実際の描画値を返す (ASS とプレビューの共通元)。"""
         scale = height / REFERENCE_HEIGHT
         font_size = self.font_size(height)
-        # 実際に使われるフォント (差し替え後) で校正係数を選ぶ
-        ratio = font_em_ratio(resolve_font(self.font))
+        # 実際に使われるフォント (差し替え後) を layout にも載せる。
+        # プレビューと焼き込みで同じファミリを使うため。
+        family = resolve_font(self.font)
+        ratio = font_em_ratio(family)
         outline = round(self.outline * scale, 3)
         return StyleLayout(
-            font=self.font,
+            font=family,
             font_size=font_size,
             em_size=round(font_size * ratio, 2),
-            box_line_height=round(font_size * BOX_LINE_HEIGHT, 2),
+            # 箱の総高さ = Fontsize + 2×Outline (実測)
+            box_line_height=round(font_size + 2 * outline, 2),
             bold=self.bold,
             primary=normalize_color(self.primary),
             outline_color=normalize_color(self.outline_color),
@@ -246,7 +249,7 @@ class SubtitleStyle:
             margin_v=round(height * self.margin_v_ratio),
             margin_lr=round(width * self.margin_lr_ratio),
             border_style=self.border_style,
-            calibrated=is_calibrated(resolve_font(self.font)),
+            calibrated=is_calibrated(family),
         )
 
     def normalized(self) -> SubtitleStyle:

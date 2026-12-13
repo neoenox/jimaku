@@ -631,19 +631,23 @@ function applyLayout() {
   s.paddingTop = lay.position === "top" ? `${margin}px` : "0";
   s.paddingBottom = lay.position === "bottom" ? `${margin}px` : "0";
 
-  // BOX は libass と同じく「テキストのレイアウト枠」いっぱいの矩形。
-  // 高さは行の高さ (boxLineHeight)、幅は文字の送り幅になる。
+  // BOX は「文字の枠 + 2×Outline」の矩形 (実測)。padding で外側に広げ,
+  // 同じ量の負の margin で文字位置を戻すので, 文字は動かない。
+  const pad = box ? Math.max(0, lay.outline * f) : 0;
   for (const span of overlay.children) {
-    span.style.padding = "0";
     span.style.boxShadow = "none";
     if (box) {
       span.style.display = "inline-block";
       span.style.background = lay.backColor;
-      span.style.lineHeight = `${(lay.boxLineHeight ?? lay.fontSize * 1.25) * f}px`;
+      span.style.lineHeight = `${lay.fontSize * f}px`;
+      span.style.padding = `${pad.toFixed(2)}px`;
+      span.style.margin = `-${pad.toFixed(2)}px`;
     } else {
       span.style.display = "block";
       span.style.background = "transparent";
       span.style.lineHeight = "1.25";
+      span.style.padding = "0";
+      span.style.margin = "0";
     }
   }
 }

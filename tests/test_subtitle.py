@@ -3,7 +3,9 @@ from __future__ import annotations
 import pytest
 
 from jimaku.cue import Cue
+from jimaku.fonts import resolve_font
 from jimaku.subtitle import (
+    STYLE_PRESETS,
     ass_time,
     srt_time,
     to_ass,
@@ -77,7 +79,9 @@ def test_to_ass_escapes_braces() -> None:
 def test_to_ass_font_size_scales_with_height() -> None:
     small = to_ass([], width=1280, height=720)
     large = to_ass([], width=1920, height=1080)
-    assert "Yu Gothic UI" in small and "Yu Gothic UI" in large
+    # フォントは環境で差し替わるため, 解決後の名前で比較する
+    family = resolve_font(STYLE_PRESETS["standard"].font)
+    assert family in small and family in large
     # Fontsize は高さに比例する
     assert ",37," in small or ",38," in small
     assert ",56," in large or ",55," in large

@@ -16,7 +16,12 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 from .cue import Cue
-from .fonts import DEFAULT_FONT_EM_RATIO, font_em_ratio, resolve_font
+from .fonts import (
+    DEFAULT_FONT_EM_RATIO,
+    font_em_ratio,
+    is_calibrated,
+    resolve_font,
+)
 
 # --- 時刻フォーマット -----------------------------------------------------
 
@@ -95,6 +100,11 @@ ALIGNMENT_POSITION = {v: k for k, v in POSITION_ALIGNMENT.items()}
 #: outline / shadow の基準動画高さ (この高さの px として指定する)
 REFERENCE_HEIGHT = 1080
 
+#: BOX スタイル (BorderStyle=3) の箱の高さ / Fontsize。
+#: libass は箱を「テキストのレイアウト枠」として描き, 高さは行の高さになる。
+#: 1280x720 での実測 (Fontsize 43 -> 54px, 64 -> 80px) から 1.25。
+BOX_LINE_HEIGHT = 1.25
+
 #: libass の ``Fontsize`` と実際の全角送りの比 (既定フォントでの値)。
 #:
 #: ASS の Fontsize はフォントの ascent+descent を 1 とするため, 全角1文字の
@@ -149,6 +159,8 @@ class StyleLayout:
     font: str
     font_size: int
     em_size: float
+    #: BOX スタイルの箱の高さ (動画座標 px)
+    box_line_height: float
     bold: bool
     primary: str
     outline_color: str
@@ -160,12 +172,15 @@ class StyleLayout:
     margin_v: int
     margin_lr: int
     border_style: int
+    #: このフォントの校正係数が実測値か (False ならプレビューの文字サイズは近似)
+    calibrated: bool = True
 
     def to_dict(self) -> dict[str, object]:
         return {
             "font": self.font,
             "fontSize": self.font_size,
             "emSize": self.em_size,
+            "boxLineHeight": self.box_line_height,
             "bold": self.bold,
             "primary": self.primary,
             "outlineColor": self.outline_color,
@@ -177,6 +192,7 @@ class StyleLayout:
             "marginV": self.margin_v,
             "marginLR": self.margin_lr,
             "borderStyle": self.border_style,
+            "calibrated": self.calibrated,
         }
 
 
@@ -214,13 +230,11 @@ class SubtitleStyle:
         # 実際に使われるフォント (差し替え後) で校正係数を選ぶ
         ratio = font_em_ratio(resolve_font(self.font))
         outline = round(self.outline * scale, 3)
-        if self.border_style == 3:
-            # BOX は Outline が「箱の余白」になる。0 だと箱が出ないため下限を設ける。
-            outline = max(outline, round(font_size * 0.12, 3))
         return StyleLayout(
             font=self.font,
             font_size=font_size,
             em_size=round(font_size * ratio, 2),
+            box_line_height=round(font_size * BOX_LINE_HEIGHT, 2),
             bold=self.bold,
             primary=normalize_color(self.primary),
             outline_color=normalize_color(self.outline_color),
@@ -232,6 +246,7 @@ class SubtitleStyle:
             margin_v=round(height * self.margin_v_ratio),
             margin_lr=round(width * self.margin_lr_ratio),
             border_style=self.border_style,
+            calibrated=is_calibrated(resolve_font(self.font)),
         )
 
     def normalized(self) -> SubtitleStyle:

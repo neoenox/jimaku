@@ -296,14 +296,12 @@ def test_short_consecutive_utterances_are_merged() -> None:
 
 
 def test_unreadable_cues_are_reported_not_silently_degraded() -> None:
-    words = _mimic("はい。") + _mimic("そうですね、たしかにそうだと思います。", 0.48)
-    opts = CueOptions(
-        min_duration=2.0, tail=0.4, max_cue_width=12, max_line_width=12
-    )
+    """どんな分割でも読めない場合は, 黙って劣化せず件数を報告する。"""
+    # 60文字を1秒で喋る想定 → どの分割でも max_cps を超える
+    words = _mimic("あ" * 60, 0.0, per=1.0 / 60)
+    opts = CueOptions(max_cps=14.0, max_cue_width=32, max_line_width=16)
     cues = build_cues(words, opts)
-    issues = timing_issues(cues, opts)
-    # 「はい。」は 0.43 秒しか出せない → 満たせないことを報告する
-    assert issues["too_short"] >= 1
+    assert timing_issues(cues, opts)["too_fast"] >= 1
 
 
 def test_no_cue_starts_before_speech_even_after_merging() -> None:
@@ -334,3 +332,26 @@ def test_trailing_fragment_is_merged_into_previous_cue() -> None:
     assert len(cues) == 1, [c.text for c in cues]
     assert cues[0].text.endswith("完成します。")
     assert len(cues[0].lines) <= 2
+
+
+def test_fast_repeated_chars_are_not_dropped() -> None:
+    """速い発話の連続同文字を重複として消さない。
+
+    「あ」60文字を1秒で喋ると1文字あたり約17ms。以前は重複判定の許容
+    0.05秒に引っかかり, 60文字が16文字まで欠落していた。
+    """
+    words = [Word(start=round(i / 60, 4), end=round((i + 1) / 60, 4), text="あ") for i in range(60)]
+    cleaned = clean_words(words)
+    assert "".join(x.text for x in cleaned) == "あ" * 60
+
+
+def test_dp_does_not_leave_trailing_fragment() -> None:
+    """貪欲詰めだと末尾に残っていた断片が, DP で解消されること。"""
+    text = "このツールは、動画の音声を自動で認識して、字幕ファイルを作成します。"
+    words = mimic(text, 0.0)
+    opts = CueOptions(max_line_width=16, max_lines=2, max_cue_width=28)
+    cues = build_cues(words, opts)
+    for cue in cues:
+        assert cue.width >= opts.min_cue_width, (
+            f"断片が残っています: {cue.lines}"
+        )

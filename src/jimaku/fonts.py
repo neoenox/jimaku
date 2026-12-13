@@ -47,11 +47,15 @@ GENERIC_FALLBACK = "sans-serif"
 
 #: フォントごとの「全角送り / Fontsize」の実測値。
 #: 係数はフォントの ascender+descender と units_per_em の比で決まる。
+#: 実測値 (1280x720, 全角「あ」2文字と8文字の差分から送りを求めた)。
+#: 未測定のフォントはここに入れない (is_calibrated() が False になる)。
 FONT_EM_RATIOS: dict[str, float] = {
     "Yu Gothic UI": 0.616,
-    "Yu Gothic": 0.616,
+    "Yu Gothic": 0.775,
+    "Meiryo UI": 0.643,
+    "Meiryo": 0.667,
+    "MS Gothic": 1.000,
     "Noto Sans CJK JP": 0.690,
-    "Noto Sans JP": 0.690,
 }
 DEFAULT_FONT_EM_RATIO = 0.616
 

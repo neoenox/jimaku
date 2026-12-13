@@ -171,10 +171,15 @@ def test_font_size_120px_is_reachable() -> None:
 def test_uncalibrated_font_is_reported() -> None:
     from jimaku.fonts import is_calibrated
 
+    # 実測して表に入れたものだけ True
     assert is_calibrated("Yu Gothic UI") is True
+    assert is_calibrated("Yu Gothic") is True
+    assert is_calibrated("Meiryo") is True
+    assert is_calibrated("MS Gothic") is True
     assert is_calibrated("Noto Sans CJK JP") is True
-    assert is_calibrated("MS Gothic") is False
-    assert is_calibrated("Noto Sans JP") is True  # 別名として登録
+    # 未測定 (実機で送りを測っていない) ものは False
+    assert is_calibrated("Noto Sans JP") is False
+    assert is_calibrated("BIZ UDPGothic") is False
 
 
 # --- 8. 字幕編集で重複を作れない ------------------------------------------

@@ -122,7 +122,9 @@ class FakeTranscriber:
         return list(type(self).words)
 
 
-def fake_run_result(source: Path, formats: list[str]) -> RunResult:
+def fake_run_result(
+    source: Path, formats: list[str], *, burn: bool = False
+) -> RunResult:
     """server テスト用: 実ファイルを書いて結果を返す。"""
     cues = [
         Cue(start=0.0, end=1.2, lines=["こんにちは。"]),
@@ -133,6 +135,10 @@ def fake_run_result(source: Path, formats: list[str]) -> RunResult:
         path = source.with_suffix(f".{fmt}")
         path.write_text(f"{fmt} ダミー\n", encoding="utf-8")
         files[fmt] = path
+    if burn:
+        hardsub = source.with_suffix(".hardsub.mp4")
+        hardsub.write_bytes(b"fake-hardsub")
+        files["hardsub"] = hardsub
     return RunResult(
         source=source,
         cues=cues,

@@ -365,60 +365,7 @@ def test_layout_em_size_uses_calibration() -> None:
     assert lay.em_size == pytest.approx(lay.font_size * ratio, abs=0.01)
 
 
-def test_box_style_paints_with_outline_colour() -> None:
-    """BOX は libass の仕様に合わせ, 箱の色を OutlineColour に入れること。"""
-    style = SubtitleStyle(
-        border_style=3, back_color="#00ff0080", outline=4.0, outline_color="#0000ffff"
-    )
-    fields = parse_ass_style(to_ass([], width=1280, height=720, style=style))
-    layout = style.layout(1280, 720)
-    # 箱の色 = back_color (outline_color ではない)
-    assert fields["OutlineColour"] == to_ass_color(layout.back_color)
-    assert fields["BorderStyle"] == "3"
-    assert float(fields["Outline"]) > 0
-
-
-def test_box_layout_exposes_line_height() -> None:
-    """BOX の箱の高さ (= 行の高さ) を layout が返すこと。"""
-    lay = SubtitleStyle(border_style=3, size_ratio=64 / 1080).layout(1920, 1080)
-    assert lay.box_line_height == pytest.approx(lay.font_size * 1.25, abs=0.01)
-
-
-@requires_ffmpeg
-@requires_render
-def test_box_rect_matches_layout_model(
-    tmp_path: Path, black_video: Path
-) -> None:
-    """焼き込んだ箱の矩形が layout のモデル (幅=送り, 高さ=1.25*Fontsize) と一致する。
-
-    プレビューはこのモデルで描いているため, ここが崩れると両者がずれる。
-    """
-    style = SubtitleStyle(
-        position="bottom",
-        primary="#ff0000",
-        back_color="#00ff0080",
-        border_style=3,
-        outline=4.0,
-        shadow=0.0,
-    )
-    lay = style.layout(BLACK_MP4_W, BLACK_MP4_H)
-    frame = grab_frame(burn_with_style(tmp_path, black_video, style))
-
-    green = (frame[:, :, 1] > 60) & (frame[:, :, 0] < 60) & (frame[:, :, 2] < 60)
-    ys, xs = np.nonzero(green)
-    assert xs.size > 0, "箱が描画されていません"
-    width = int(xs.max() - xs.min() + 1)
-    height = int(ys.max() - ys.min() + 1)
-
-    # 高さ = 1.25 * Fontsize
-    assert height == pytest.approx(lay.box_line_height, rel=0.06), (
-        f"箱の高さ {height} がモデル {lay.box_line_height} と違います"
-    )
-    # 幅 = 3文字ぶんの送り
-    advance = 3 * lay.font_size * font_em_ratio(resolve_font(style.font))
-    assert width == pytest.approx(advance, rel=0.08), (
-        f"箱の幅 {width} が送り {advance:.1f} と違います"
-    )
+# --- 校正 (FONT_EM_RATIO) と BOX の扱い ----------------------------------
 
 
 def test_normal_style_keeps_outline_as_specified() -> None:
@@ -503,3 +450,53 @@ def test_rendered_glyph_size_matches_calibration(
     advance = (bbox_width("あ" * 8) - bbox_width("あ" * 2)) / 6
     ratio = font_em_ratio(resolve_font(style.font))
     assert advance == pytest.approx(lay.font_size * ratio, rel=0.08)
+
+
+def test_box_style_paints_with_outline_colour() -> None:
+    """BOX は libass の仕様に合わせ, 箱の色を OutlineColour に入れること。"""
+    style = SubtitleStyle(
+        border_style=3, back_color="#00ff0080", outline=4.0, outline_color="#0000ffff"
+    )
+    fields = parse_ass_style(to_ass([], width=1280, height=720, style=style))
+    layout = style.layout(1280, 720)
+    assert fields["OutlineColour"] == to_ass_color(layout.back_color)
+    assert fields["BorderStyle"] == "3"
+    assert float(fields["Outline"]) > 0
+
+
+def test_box_layout_exposes_line_height() -> None:
+    """BOX の箱の総高さ (= Fontsize + 2×Outline) を layout が返すこと。"""
+    lay = SubtitleStyle(border_style=3, size_ratio=64 / 1080).layout(1920, 1080)
+    assert lay.box_line_height == pytest.approx(lay.font_size + 2 * lay.outline, abs=0.01)
+
+
+@requires_ffmpeg
+@requires_render
+def test_box_rect_matches_layout_model(tmp_path: Path, black_video: Path) -> None:
+    """箱の矩形がモデル (高さ = Fontsize + 2×Outline) と一致し,
+    幅が outline の増分の 2 倍だけ広がること。
+    """
+    def measure(outline: float):
+        style = SubtitleStyle(
+            position="bottom",
+            primary="#ff0000",
+            back_color="#00ff0080",
+            border_style=3,
+            outline=outline,
+            shadow=0.0,
+        )
+        lay = style.layout(BLACK_MP4_W, BLACK_MP4_H)
+        frame = grab_frame(burn_with_style(tmp_path, black_video, style))
+        green = (frame[:, :, 1] > 60) & (frame[:, :, 0] < 60) & (frame[:, :, 2] < 60)
+        ys, xs = np.nonzero(green)
+        assert xs.size > 0, "箱が描画されていません"
+        return int(xs.max() - xs.min() + 1), int(ys.max() - ys.min() + 1), lay
+
+    w1, h1, lay1 = measure(2.0)
+    w2, h2, lay2 = measure(8.0)
+
+    assert h1 == pytest.approx(lay1.box_line_height, abs=2.0)
+    assert h2 == pytest.approx(lay2.box_line_height, abs=2.0)
+    delta = 2 * (lay2.outline - lay1.outline)
+    assert (w2 - w1) == pytest.approx(delta, abs=3.0)
+

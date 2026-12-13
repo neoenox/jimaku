@@ -631,13 +631,20 @@ function applyLayout() {
   s.paddingTop = lay.position === "top" ? `${margin}px` : "0";
   s.paddingBottom = lay.position === "bottom" ? `${margin}px` : "0";
 
-  // BOX は libass と同じく「文字の外側に余白ぶん広がる矩形」。
-  // padding だと文字位置がずれるので, 位置を変えない box-shadow で描く。
-  const boxPad = Math.max(0, lay.outline * f);
+  // BOX は libass と同じく「テキストのレイアウト枠」いっぱいの矩形。
+  // 高さは行の高さ (boxLineHeight)、幅は文字の送り幅になる。
   for (const span of overlay.children) {
-    span.style.background = "transparent";
     span.style.padding = "0";
-    span.style.boxShadow = box ? `0 0 0 ${boxPad.toFixed(2)}px ${lay.backColor}` : "none";
+    span.style.boxShadow = "none";
+    if (box) {
+      span.style.display = "inline-block";
+      span.style.background = lay.backColor;
+      span.style.lineHeight = `${(lay.boxLineHeight ?? lay.fontSize * 1.25) * f}px`;
+    } else {
+      span.style.display = "block";
+      span.style.background = "transparent";
+      span.style.lineHeight = "1.25";
+    }
   }
 }
 
@@ -658,10 +665,13 @@ function updateStyleNumbers() {
 
   const lay = state.layout;
   if (lay) {
+    const approx = lay.calibrated === false
+      ? "（このフォントは校正未実施のため、文字サイズは近似です）"
+      : "";
     $("#st-numbers").textContent =
       `この動画 (${state.videoW}×${state.videoH}) での実際の値: ` +
       `文字 ${lay.fontSize}px / 縁取り ${lay.outline}px / 影 ${lay.shadow}px / ` +
-      `余白 ${lay.marginV}px / 位置 ${lay.position}`;
+      `余白 ${lay.marginV}px / 位置 ${lay.position}${approx}`;
   }
 }
 

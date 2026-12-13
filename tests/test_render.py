@@ -22,7 +22,7 @@ import pytest
 
 from jimaku.burn import burn_in, has_japanese_font
 from jimaku.cue import Cue
-from jimaku.fonts import font_em_ratio, resolve_font
+from jimaku.fonts import FONT_CANDIDATES, font_em_ratio, resolve_font
 from jimaku.subtitle import (
     REFERENCE_HEIGHT,
     SubtitleStyle,
@@ -378,16 +378,99 @@ def test_box_style_paints_with_outline_colour() -> None:
     assert float(fields["Outline"]) > 0
 
 
-def test_box_style_keeps_minimum_padding() -> None:
-    """余白 0 でも箱が出るよう下限が入ること (ASS とプレビュー共通)。"""
-    lay = SubtitleStyle(border_style=3, outline=0.0).layout(1920, 1080)
-    assert lay.outline >= lay.font_size * 0.12 - 0.01
+def test_box_layout_exposes_line_height() -> None:
+    """BOX の箱の高さ (= 行の高さ) を layout が返すこと。"""
+    lay = SubtitleStyle(border_style=3, size_ratio=64 / 1080).layout(1920, 1080)
+    assert lay.box_line_height == pytest.approx(lay.font_size * 1.25, abs=0.01)
+
+
+@requires_ffmpeg
+@requires_render
+def test_box_rect_matches_layout_model(
+    tmp_path: Path, black_video: Path
+) -> None:
+    """焼き込んだ箱の矩形が layout のモデル (幅=送り, 高さ=1.25*Fontsize) と一致する。
+
+    プレビューはこのモデルで描いているため, ここが崩れると両者がずれる。
+    """
+    style = SubtitleStyle(
+        position="bottom",
+        primary="#ff0000",
+        back_color="#00ff0080",
+        border_style=3,
+        outline=4.0,
+        shadow=0.0,
+    )
+    lay = style.layout(BLACK_MP4_W, BLACK_MP4_H)
+    frame = grab_frame(burn_with_style(tmp_path, black_video, style))
+
+    green = (frame[:, :, 1] > 60) & (frame[:, :, 0] < 60) & (frame[:, :, 2] < 60)
+    ys, xs = np.nonzero(green)
+    assert xs.size > 0, "箱が描画されていません"
+    width = int(xs.max() - xs.min() + 1)
+    height = int(ys.max() - ys.min() + 1)
+
+    # 高さ = 1.25 * Fontsize
+    assert height == pytest.approx(lay.box_line_height, rel=0.06), (
+        f"箱の高さ {height} がモデル {lay.box_line_height} と違います"
+    )
+    # 幅 = 3文字ぶんの送り
+    advance = 3 * lay.font_size * font_em_ratio(resolve_font(style.font))
+    assert width == pytest.approx(advance, rel=0.08), (
+        f"箱の幅 {width} が送り {advance:.1f} と違います"
+    )
 
 
 def test_normal_style_keeps_outline_as_specified() -> None:
     """通常スタイルでは余白の下限を掛けないこと。"""
     lay = SubtitleStyle(border_style=1, outline=0.0).layout(1920, 1080)
     assert lay.outline == 0.0
+
+
+@requires_ffmpeg
+@requires_render
+@pytest.mark.parametrize("family", [f for f, _ in FONT_CANDIDATES])
+def test_each_installed_font_ratio_matches_table(
+    tmp_path: Path, black_video: Path, family: str
+) -> None:
+    """表の係数が, 実機の各フォントで実測と一致すること。
+
+    表の値が実装から乖離する (コピペミスなど) のを防ぐ。
+    """
+    from jimaku.fonts import installed_fonts
+
+    if not installed_fonts().get(family):
+        pytest.skip(f"{family} がインストールされていません")
+
+    style = SubtitleStyle(
+        font=family,
+        position="top",
+        primary="#ffffff",
+        outline=0.0,
+        shadow=0.0,
+        size_ratio=64 / 1080,
+    )
+    lay = style.layout(BLACK_MP4_W, BLACK_MP4_H)
+
+    def bbox_width(text: str) -> int:
+        out = tmp_path / f"{family}-{len(text)}.mp4"
+        burn_in(
+            black_video,
+            [Cue(0.0, BLACK_MP4_SECONDS, [text])],
+            out,
+            width=BLACK_MP4_W,
+            height=BLACK_MP4_H,
+            opts=__import__("jimaku.burn", fromlist=["BurnOptions"]).BurnOptions(style=style),
+        )
+        frame = grab_frame(out)
+        xs = np.nonzero(frame.max(axis=2) > 120)[1]
+        assert xs.size > 0, f"{family} で描画できませんでした"
+        return int(xs.max() - xs.min() + 1)
+
+    advance = (bbox_width("あ" * 8) - bbox_width("あ" * 2)) / 6
+    assert advance == pytest.approx(lay.font_size * font_em_ratio(family), rel=0.06), (
+        f"{family}: 実測 {advance:.2f} が表の係数と一致しません"
+    )
 
 
 @requires_ffmpeg

@@ -163,6 +163,11 @@ def _fallback_tokens(text: str) -> list[_Tok]:
 # --- 文節へのまとめ上げ ---------------------------------------------------
 
 
+def _is_katakana(text: str) -> bool:
+    """カタカナ（と長音符）だけの語か。"""
+    return bool(text) and all("ァ" <= ch <= "ヺ" or ch == "ー" for ch in text)
+
+
 def _starts_new_bunsetsu(prev: _Tok, cur: _Tok) -> bool:
     """``cur`` の直前で文節を切るか。"""
     # 句読点・記号は直前の文節に付ける
@@ -177,9 +182,23 @@ def _starts_new_bunsetsu(prev: _Tok, cur: _Tok) -> bool:
     if prev.pos1 == "接尾辞":
         return False
     # 非自立名詞 ("こと" "もの" "ん") は前の文節に付く
-    if prev.pos1 == "名詞" and prev.pos2 in ("非自立", "数詞"):
+    if prev.pos1 == "名詞" and prev.pos2.startswith("非自立"):
         return False
-    if cur.pos1 == "名詞" and cur.pos2 == "非自立":
+    if cur.pos1 == "名詞" and cur.pos2.startswith("非自立"):
+        return False
+    # 非自立可能な動詞は, 名詞直後 (「認識して」の "し") か
+    # て/で の後 (「食べている」の "いる") のときだけ前と一体。
+    # 「田中さんが来た」の "来た" は自立語なので切る。
+    if cur.pos1 == "動詞" and cur.pos2.startswith("非自立"):
+        return not (prev.pos1 == "名詞" or prev.surface in ("て", "で"))
+    # 形式名詞・様態 ("ように" "そう" の "よう") は前と一体
+    if cur.pos1 == "形状詞" and cur.pos2 == "助動詞語幹":
+        return False
+    # 数詞 + 助数詞 ("数" + "秒", "三" + "時間") は一体
+    if prev.pos1 == "名詞" and prev.pos2 == "数詞":
+        return False
+    # 名詞 + カタカナ語 ("字幕" + "ファイル") は複合語として一体
+    if prev.pos1 == "名詞" and cur.pos1 == "名詞" and _is_katakana(cur.surface):
         return False
     # 形容詞 + 名詞 は連体修飾なので一体にする ("いい" + "天気")
     if prev.pos1 in ("形容詞", "連体詞") and cur.pos1 in ("名詞", "形状詞"):

@@ -130,9 +130,10 @@ def _is_dup(prev: Word, cur: Word) -> bool:
     """
     if cur.text != prev.text:
         return False
-    # 同じ語が同じ時刻で再生されている = ループ。
-    # 時間が進んでいる場合は正当な繰り返し (「とても」「ますます」) なので残す。
-    return abs(cur.start - prev.start) <= 0.05
+    # ループは「同じ時刻で再生される」または「前の語と重なる」。
+    # 時間が進んでいる場合は正当な繰り返し (「いい」「ますます」,
+    # 速い発話の連続同文字) なので消してはいけない。
+    return abs(cur.start - prev.start) <= 0.005 or cur.start < prev.end - 0.01
 
 
 def _drop_repeated_blocks(words: list[Word], max_block: int = 12) -> list[Word]:
@@ -149,9 +150,14 @@ def _drop_repeated_blocks(words: list[Word], max_block: int = 12) -> list[Word]:
             # 全部同じ文字の繰り返し (「あああ…」) は正当な発話なので残す
             if len({x.text for x in first}) < 2:
                 continue
-            # ループ hallucination は「同じ時刻で再生される」のが特徴。
-            # 正当な言い直しは時間が進むので消してはいけない。
-            if second[0].start <= first[0].start + 0.05:
+            # ループ hallucination は「同じ時刻で再生される」か
+            # 「1ブロック目と重なる」のが特徴。正当な言い直しは時間が
+            # 進むので消してはいけない。
+            replay = (
+                abs(second[0].start - first[0].start) <= 0.005
+                or second[0].start < first[-1].end - 0.01
+            )
+            if replay:
                 del out[n - size :]
                 break
     return out
@@ -299,10 +305,113 @@ def _pieces(sentence: list[Word]) -> list[_Piece]:
     return out
 
 
+#: 字幕1枚あたりの固定コスト (枚数が増えるほど不利)
+_CUE_COST = 6.0
+#: 断片 (min_cue_width 未満) を作るペナルティ
+_FRAGMENT_COST = 60.0
+#: 目標とする埋まり具合
+_FILL_TARGET = 0.9
+
+
+def _group_cost(width: float, capacity: float, opts: CueOptions) -> float:
+    """1枚ぶんのコスト。断片を作らず, 枚数を抑え, ほどよく埋める。"""
+    cost = _CUE_COST
+    if width < opts.min_cue_width:
+        cost += _FRAGMENT_COST
+    fill = width / capacity if capacity > 0 else 1.0
+    cost += (fill - _FILL_TARGET) ** 2 * 12.0
+    if width > capacity:
+        cost += (width - capacity) ** 2 * 50.0
+    return cost
+
+
+def _pause_segments(
+    pieces: list[_Piece], sentence: list[Word], opts: CueOptions
+) -> list[list[_Piece]]:
+    """読点のあとに十分なポーズがある位置で, まず大きく区切る。
+
+    ここで切るのは「長い無音の間に字幕を出し続けない」ため。
+    区切った中で DP により詰め直す。
+    """
+    segments: list[list[_Piece]] = []
+    cur: list[_Piece] = []
+    width = 0.0
+    for i, p in enumerate(pieces):
+        cur.append(p)
+        width += p.width
+        if i + 1 >= len(pieces):
+            break
+        nxt = pieces[i + 1]
+        gap = sentence[nxt.word_from].start - sentence[p.word_to].end
+        if (
+            p.text[-1:] in COMMA
+            and gap >= opts.comma_gap
+            and width >= opts.comma_break_min
+            and (width + nxt.width) > opts.comma_break_min
+        ):
+            segments.append(cur)
+            cur, width = [], 0.0
+    if cur:
+        segments.append(cur)
+    return segments
+
+
+def _dp_groups(
+    segment: list[_Piece], sentence: list[Word], opts: CueOptions
+) -> list[list[_Piece]]:
+    """区間分割の DP。
+
+    幅・時間の制約を満たす切り方のうち, 「断片が少ない・枚数が少ない・
+    ほどよく埋まる」ものを選ぶ。貪欲だと, 幅上限まで埋めた最後に
+    短い断片が残る。
+    """
+    n = len(segment)
+    if n <= 1:
+        return [segment]
+
+    capacity = merge_capacity(opts)
+    INF = float("inf")
+    best = [INF] * (n + 1)
+    back = [-1] * (n + 1)
+    best[0] = 0.0
+
+    for i in range(1, n + 1):
+        width = 0.0
+        for j in range(i - 1, -1, -1):
+            width += segment[j].width
+            single = j == i - 1
+            # 1文節だけなら幅超過も許す (それ以上は分割できない)
+            if not single and width > capacity:
+                break
+            start_t = sentence[segment[j].word_from].start
+            end_t = sentence[segment[i - 1].word_to].end
+            if not single and (end_t - start_t) > opts.max_duration:
+                break
+            if best[j] == INF:
+                continue
+            cost = best[j] + _group_cost(width, capacity, opts)
+            if cost < best[i]:
+                best[i] = cost
+                back[i] = j
+
+    if back[n] < 0:
+        return [segment]
+    groups: list[list[_Piece]] = []
+    i = n
+    while i > 0:
+        j = back[i]
+        groups.append(segment[j:i])
+        i = j
+    groups.reverse()
+    return groups
+
+
 def split_into_cues(sentence: list[Word], opts: CueOptions) -> list[list[Word]]:
     """1文を字幕1枚に収まる単位へ分割する。
 
-    幅と時間だけでなく、読点のあとのポーズでも切る。"""
+    読点後のポーズで大きく区切ったうえで, 各区間を DP で詰め直す。
+    幅と時間の制約を守りつつ, 末尾に短い断片が残らないようにする。
+    """
     if not sentence:
         return []
     pieces = _pieces(sentence)
@@ -310,28 +419,8 @@ def split_into_cues(sentence: list[Word], opts: CueOptions) -> list[list[Word]]:
         return [sentence]
 
     groups: list[list[_Piece]] = []
-    cur: list[_Piece] = []
-    for p in pieces:
-        if cur:
-            w = sum(x.width for x in cur)
-            start_t = sentence[cur[0].word_from].start
-            end_t = sentence[cur[-1].word_to].end
-            gap = sentence[p.word_from].start - end_t
-            too_wide = w + p.width > opts.max_cue_width
-            too_long = (max(end_t, sentence[p.word_to].end) - start_t) > opts.max_duration
-            # 読点のあとにポーズがあれば切る。ただし短すぎる断片は作らない
-            comma_break = (
-                gap >= opts.comma_gap
-                and cur[-1].text[-1:] in COMMA
-                and w >= opts.comma_break_min
-                and (w + p.width) > opts.comma_break_min
-            )
-            if too_wide or too_long or comma_break:
-                groups.append(cur)
-                cur = []
-        cur.append(p)
-    if cur:
-        groups.append(cur)
+    for segment in _pause_segments(pieces, sentence, opts):
+        groups.extend(_dp_groups(segment, sentence, opts))
 
     groups = _repair_fragments(groups, sentence, opts)
 

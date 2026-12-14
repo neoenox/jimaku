@@ -15,7 +15,8 @@ import pytest
 from fastapi.testclient import TestClient
 
 import jimaku.jobs.runner as runner_mod
-from jimaku.pipeline import CancelledError
+from jimaku.jobs import JobStore, QueueFull
+from jimaku.pipeline import CancelledError, RunOptions
 from jimaku.server import create_app
 
 from .conftest import fake_run_result
@@ -316,3 +317,76 @@ def test_delete_failure_keeps_job_state(
 
     # 消せなかったのでジョブは残っている (状態を失わない)
     assert client.app.state.store.get(job_id) is not None
+
+
+# --- Issue #10: キュー満杯時の retry が成果物を壊さない ---------------------
+
+
+def _completed_job(store, *, mode: str = "full"):
+    job = store.create("done.mp4")
+    src = job.workdir / "done.mp4"
+    src.write_text("source", encoding="utf-8")
+    srt = job.workdir / "done.srt"
+    srt.write_text("字幕データ", encoding="utf-8")
+    job.options = RunOptions()
+    job.source = src
+    job.mode = mode
+    job.status = "done"
+    job.cues = [{"start": 0.0, "end": 1.0, "lines": ["字幕"]}]
+    job.stats = {"cues": 1, "width": 640, "height": 360}
+    job.paths = {"srt": srt, "source": src}
+    if mode == "burn":
+        hardsub = job.workdir / "done.hardsub.mp4"
+        hardsub.write_bytes(b"video")
+        job.paths = {"srt": srt, "hardsub": hardsub, "source": src}
+        job.stats["hardsub_stale"] = False
+    job.files = job.file_urls()
+    return job
+
+
+def _fill_queue(store, monkeypatch: pytest.MonkeyPatch, src: Path) -> None:
+    # ワーカーを止めて, キューに溜まったままにする
+    monkeypatch.setattr(store, "_ensure_worker", lambda: None)
+    waiting = store.create("waiting.mp4")
+    store.submit(waiting, RunOptions(), src)
+    assert store.queue_size() == store.max_queue
+
+
+def test_retry_when_queue_full_keeps_artifacts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """キュー満杯で retry が拒否されるとき, 成果物と状態を一切変更しない。"""
+    store = JobStore(tmp_path / "jobs", max_queue=1)
+    job = _completed_job(store)
+    paths_before = dict(job.paths)
+    files_before = dict(job.files)
+    cues_before = list(job.cues)
+    stats_before = dict(job.stats)
+
+    _fill_queue(store, monkeypatch, job.source)
+    with pytest.raises(QueueFull):
+        store.retry(job.id)
+
+    assert job.paths == paths_before
+    assert job.files == files_before
+    assert job.cues == cues_before
+    assert job.stats == stats_before
+    assert job.status == "done"
+    assert (job.workdir / "done.srt").read_text(encoding="utf-8") == "字幕データ"
+
+
+def test_retry_when_queue_full_keeps_hardsub_in_burn_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """焼き直しモードでも, 拒否時に hardsub を消さない。"""
+    store = JobStore(tmp_path / "jobs", max_queue=1)
+    job = _completed_job(store, mode="burn")
+    hardsub = job.paths["hardsub"]
+    _fill_queue(store, monkeypatch, job.source)
+
+    with pytest.raises(QueueFull):
+        store.retry(job.id)
+
+    assert hardsub.is_file(), "hardsub が消えています"
+    assert "hardsub" in job.paths
+    assert job.status == "done"

@@ -180,27 +180,37 @@ class JobStore:
                 if i in self._jobs and not self._jobs[i].delete_requested
             ]
 
+    def _check_enqueue_locked(self, job: Job) -> None:
+        """投入してよいか (ロック内で呼ぶ)。"""
+        # 同じジョブを二重に走らせない (状態確認と投入を同じロック内で行う)
+        if job.status == RUNNING or any(item[0] == job.id for item in self._queue):
+            raise JobActive("このジョブは既に実行中または待機中です")
+        if len(self._queue) >= self.max_queue:
+            raise QueueFull(
+                f"待機中のジョブが上限 ({self.max_queue}) に達しています"
+            )
+
+    def _enqueue_locked(
+        self, job: Job, opts: RunOptions, source: Path, mode: str
+    ) -> None:
+        """キューへ入れる (ロック内で呼ぶ。容量は確認済みの前提)。"""
+        job.status = QUEUED
+        job.message = "順番待ち"
+        job.error = None
+        job.created = job.updated = time.time()
+        job.options = opts
+        job.source = source
+        job.mode = mode
+        job.cancel = threading.Event()
+        opts.cancel_event = job.cancel
+        self._queue.append((job.id, opts, source, mode))
+
     def submit(
         self, job: Job, opts: RunOptions, source: Path, mode: str = "full"
     ) -> None:
         with self._lock:
-            # 同じジョブを二重に走らせない (状態確認と投入を同じロック内で行う)
-            if job.status == RUNNING or any(item[0] == job.id for item in self._queue):
-                raise JobActive("このジョブは既に実行中または待機中です")
-            if len(self._queue) >= self.max_queue:
-                raise QueueFull(
-                    f"待機中のジョブが上限 ({self.max_queue}) に達しています。"
-                )
-            job.status = QUEUED
-            job.message = "順番待ち"
-            job.error = None
-            job.created = job.updated = time.time()
-            job.options = opts
-            job.source = source
-            job.mode = mode
-            job.cancel = threading.Event()
-            opts.cancel_event = job.cancel
-            self._queue.append((job.id, opts, source, mode))
+            self._check_enqueue_locked(job)
+            self._enqueue_locked(job, opts, source, mode)
         self._ensure_worker()
         self._wake.set()
 
@@ -247,12 +257,8 @@ class JobStore:
         self.purge(job)
         return "now"
 
-    def retry(self, job_id: str) -> Job:
-        job = self.get(job_id)
-        if job is None:
-            raise KeyError(job_id)
-        if job.options is None or job.source is None or not job.source.is_file():
-            raise RuntimeError("元のファイルが残っていないため再実行できません")
+    def _clear_artifacts(self, job: Job) -> None:
+        """再実行のために前回の生成物を消す (元ファイルは残す)。"""
         if job.mode == "burn":
             # 焼き直しのやり直し: 字幕と寸法は残したまま, 動画だけ作り直す
             stale = job.paths.pop("hardsub", None)
@@ -261,18 +267,36 @@ class JobStore:
                     stale.unlink(missing_ok=True)
             job.stats.pop("hardsub_stale", None)
             job.files = job.file_urls()
-        else:
-            # 生成物だけ消して作り直す (アップロード済みの元ファイルは残す)
-            for key, path in job.paths.items():
-                if key == "source":
-                    continue
-                with contextlib.suppress(OSError):
-                    path.unlink(missing_ok=True)
-            job.paths = {}
-            job.files = {}
-            job.cues = []
-            job.stats = {}
-        self.submit(job, job.options, job.source, mode=job.mode)
+            return
+        # 生成物だけ消して作り直す (アップロード済みの元ファイルは残す)
+        for key, path in job.paths.items():
+            if key == "source":
+                continue
+            with contextlib.suppress(OSError):
+                path.unlink(missing_ok=True)
+        job.paths = {}
+        job.files = {}
+        job.cues = []
+        job.stats = {}
+
+    def retry(self, job_id: str) -> Job:
+        """完了したジョブを再実行する。
+
+        容量と状態を**ロック内で確定してから**生成物を消す。先に消してから
+        submit すると, キュー満杯で拒否されたときに成果物だけ失われる。
+        """
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None or job.delete_requested:
+                raise KeyError(job_id)
+            if job.options is None or job.source is None or not job.source.is_file():
+                raise RuntimeError("元のファイルが残っていないため再実行できません")
+            self._check_enqueue_locked(job)
+            # ここから先は失敗しない (枠を確保済み)
+            self._clear_artifacts(job)
+            self._enqueue_locked(job, job.options, job.source, job.mode)
+        self._ensure_worker()
+        self._wake.set()
         return job
 
     # -- 実行 ----------------------------------------------------------
